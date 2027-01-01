@@ -96,6 +96,12 @@ class Broker:
                         reduce_only: bool) -> LegResult:
         raise NotImplementedError
 
+    async def place_maker(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal, reduce_only: bool,
+                          timeout_ms: int = 3000, should_cancel: Optional[Callable[[], str]] = None,
+                          wake_event: Optional[asyncio.Event] = None) -> LegResult:
+        """只挂单（Post-Only / ALO）：等成交或被撤单，一定等到终态才返回（绝不留下悬空挂单）。"""
+        raise NotImplementedError
+
     async def positions(self) -> Dict[str, VenuePosition]:
         """这家交易所上现在的真实持仓：合约名 -> 持仓（只含配对里的合约）。"""
         return {}
@@ -207,6 +213,79 @@ class PaperBroker(Broker):
         self._apply(pair.symbol, filled if is_buy else -filled, result.avg_px)
         result.done_ms = (time.perf_counter() - started) * 1000
         return result
+
+    async def place_maker(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal, reduce_only: bool,
+                          timeout_ms: int = 3000, should_cancel: Optional[Callable[[], str]] = None,
+                          wake_event: Optional[asyncio.Event] = None) -> LegResult:
+        """纸面模拟 ALO 挂单：若限价立即穿过当前盘口则作废；否则挂在盘口等待真实行情触及限价成交，或被撤单 / 超时。"""
+        started = time.perf_counter()
+        self._seq += 1
+        result = LegResult(venue=self.venue, status=UNFILLED, is_buy=is_buy, req_qty=qty, limit_px=limit_px,
+                           reduce_only=reduce_only, order_id=f"paper-maker-{self.venue}-{self._seq}",
+                           sent_wall_ms=int(time.time() * 1000))
+        want = qty
+        held = self._pos.get(pair.symbol)
+        if reduce_only:
+            closable = abs(held.qty) if (held is not None and ((held.qty > 0) != is_buy)) else Decimal(0)
+            want = min(want, closable)
+            if want <= 0:
+                result.status = REJECTED
+                result.detail = "只减仓：这个方向没有可平的仓位"
+                result.done_ms = (time.perf_counter() - started) * 1000
+                return result
+        book = self._book_of(pair)
+        top = book.top() if book is not None else None
+        if top is None:
+            result.detail = "盘口不可用"
+            result.done_ms = (time.perf_counter() - started) * 1000
+            return result
+        limit = float(limit_px)
+        if (is_buy and limit >= top[1]) or ((not is_buy) and limit <= top[0]):
+            result.detail = "挂单会吃单（POST_ONLY_WOULD_CROSS），已作废"
+            result.done_ms = (time.perf_counter() - started) * 1000
+            return result
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.05, timeout_ms / 1000.0)
+        while True:
+            if should_cancel is not None:
+                why = should_cancel()
+                if why:
+                    result.detail = f"挂单已撤（{why}）"
+                    result.done_ms = (time.perf_counter() - started) * 1000
+                    return result
+            book = self._book_of(pair)
+            top = book.top() if book is not None else None
+            if top is not None:
+                bid, ask = top
+                hit = (ask <= limit) if is_buy else (bid >= limit)
+                if hit:
+                    step = self._step(pair)
+                    filled = (want / step).to_integral_value(rounding=ROUND_DOWN) * step
+                    if filled <= 0:
+                        result.detail = "数量不足最小步长"
+                        result.done_ms = (time.perf_counter() - started) * 1000
+                        return result
+                    result.status = FILLED
+                    result.filled_qty = filled
+                    result.avg_px = limit
+                    result.fee_usd = self._fee_of(pair) * float(filled) * limit
+                    self._apply(pair.symbol, filled if is_buy else -filled, limit)
+                    result.done_ms = (time.perf_counter() - started) * 1000
+                    return result
+            left = deadline - loop.time()
+            if left <= 0:
+                result.detail = "挂单超时已撤"
+                result.done_ms = (time.perf_counter() - started) * 1000
+                return result
+            wait = min(0.025, left)
+            if wake_event is not None:
+                wake_event.clear()
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(wait)
 
     def _apply(self, symbol: str, delta: Decimal, price: float) -> None:
         held = self._pos.get(symbol)

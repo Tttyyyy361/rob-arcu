@@ -1,4 +1,5 @@
 """极速增强功能的单元测试（AES-256-GCM 保险库、多账号、智能紧限价、追补、高频捕捉、防插针、盘后边界）。"""
+import asyncio
 import json
 import os
 import stat
@@ -12,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from helpers import make_pair
 
 from hedgebot.app import App
-from hedgebot.brokers import FILLED, HL, LT, UNFILLED
+from hedgebot.brokers import FILLED, HL, LT, PARTIAL, UNFILLED
 from hedgebot.config import ConfigError, ProfileBook, Secrets, redact
 from hedgebot.engine import HALTED, RUNNING, Engine
 from hedgebot.vault import ensure_master_key, is_encrypted_envelope, load_encrypted_json, master_key_path
@@ -141,6 +142,56 @@ class EngineV2UpgradesTest(EngineCase):
         diag = engine.diagnostics()
         self.assertIn("tips", diag)
         self.assertIn("total_volume_usd", diag)
+
+    async def test_alo_maker_open_adverse_cancel_partial_and_ioc_flatten(self):
+        # 1. 纸面 ALO 挂单：Arcus 100.20 / 100.22，Lighter 100.00 / 100.02 -> 卖挂 100.21（内插 1 tick）
+        engine = await self.started(arcus_order_mode="alo", eval_mode="fresh", lag_guard=False,
+                                    maker_pricing="penny", maker_timeout_ms=1000, profit_bp=0.0)
+        engine.pairs["NVDA"].fee_hl = Decimal("0")
+        self.push_lt(100.00, 100.02)
+        self.push_hl(100.20, 100.22)
+        await asyncio.sleep(0.03)
+        self.assertIsNotNone(engine.resting)
+        self.assertEqual((engine.resting["side"], engine.resting["px"]), ("卖", "100.21"))
+        # Arcus 买盘打到 100.21 -> 挂单成交，立即吃 Lighter 买单对冲，往返手续费 0！
+        self.push_hl(100.21, 100.23)
+        await self.settle()
+        self.assertIsNone(engine.resting)
+        self.assertEqual(len(engine.lots), 1)
+        self.assertAlmostEqual(engine.lots[0].hl_px, 100.21)
+        self.assertAlmostEqual(engine.lots[0].open_fee_usd, 0.0)
+
+        # 2. 防逆向选择：挂单期间 Lighter 突然大涨到 100.30 -> <1ms 立刻撤掉 Arcus 卖单，不留单腿
+        engine2 = await self.started(arcus_order_mode="alo", eval_mode="fresh", lag_guard=False,
+                                     maker_pricing="penny", maker_timeout_ms=5000, maker_cancel_bp=0.5, profit_bp=1.0)
+        engine2.pairs["NVDA"].fee_hl = Decimal("0")
+        self.push_lt(100.00, 100.02)
+        self.push_hl(100.20, 100.22)
+        await asyncio.sleep(0.03)
+        self.assertIsNotNone(engine2.resting)
+        self.push_lt(100.30, 100.32)                    # Lighter 跑偏，对冲净利变大负
+        await self.settle()
+        self.assertIsNone(engine2.resting)
+        self.assertEqual((engine2.lots, engine2.counters["maker_cancels"]), ([], 1))
+
+        # 3. ALO 部分成交 0.2 -> Lighter 精确对冲 0.2；「立即全平」一律走 IOC（不走挂单）
+        hl = FakeBroker(HL, [(PARTIAL, "0.2", 100.21), (FILLED, 100.02)])
+        lt = FakeBroker(LT, [(FILLED, 100.02), (FILLED, 100.00)])
+        engine3 = await self.started(live=True, hl=hl, lt=lt, arcus_order_mode="alo",
+                                     eval_mode="fresh", lag_guard=False, profit_bp=0.0)
+        self.push_lt(100.00, 100.02)
+        self.push_hl(100.20, 100.22)
+        await self.settle()
+        self.assertTrue(hl.orders[0].get("maker"))
+        self.assertEqual(lt.orders[0]["qty"], Decimal("0.2"))
+        self.assertEqual(len(engine3.lots), 1)
+        engine3.flatten()
+        for _ in range(50):
+            if not engine3.lots:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(engine3.lots, [])
+        self.assertFalse(hl.orders[1].get("maker"))     # 立即全平用的是 IOC，不是挂单
 
 
 class WebV2EndpointsTest(unittest.IsolatedAsyncioTestCase):

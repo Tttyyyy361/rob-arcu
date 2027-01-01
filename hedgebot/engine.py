@@ -50,13 +50,13 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from .book import DIRECTIONS, LONG_HL, LONG_LT, LocalBook, make_quote, mid_basis_bp
+from .book import DIRECTIONS, LONG_HL, LONG_LT, LocalBook, Quote, make_maker_quote, make_quote, mid_basis_bp
 from .brokers import HL, LT, REJECTED, UNFILLED, VENUE_NAMES, Broker, LegResult, VenuePosition, venue_qty
 from .config import Settings
 from .feeds import ArcusFeed, LighterFeed
-from .markets import D, Pair, ar_clamp_bounds, ar_price
+from .markets import D, Pair, ar_clamp_bounds, ar_maker_price, ar_price, ar_tick_at
 from .store import Store
-from .strategy import EntryRules, EntryView, Mark, Position, entry_view, fill_entry_bp, mark_position
+from .strategy import EntryRules, EntryView, Mark, Position, entry_view, fill_entry_bp, gross_usd, mark_position
 
 log = logging.getLogger("hedgebot.engine")
 
@@ -179,6 +179,7 @@ class Plan:
     mark: Optional[Mark] = None
     hl_sig: float = 0.0       # 信号那一刻这条腿按盘口能成交的价（紧限价就定在它上面；也用来算每条腿丢了多少）
     lt_sig: float = 0.0
+    maker: bool = False       # True = Arcus 挂单（ALO Post-Only，0 费率），False = Arcus 吃单（IOC）
 
 
 # Lighter 每张单有最小名义（一般 10 美元），一单剩下不到这个数就单独平不掉（Arcus 只减仓单不卡最小额）。
@@ -217,6 +218,8 @@ class Engine:
         self.halt_reason = ""
         self.lots: List[Position] = []
         self.busy = False
+        self.resting: Optional[Dict[str, Any]] = None   # 挂单中的 Arcus ALO 信息（给面板实时显示）
+        self._maker_wake = asyncio.Event()              # 行情变动 / 停止时 0ms 唤醒挂单防逆向检查
         self.cooldown_until = 0.0
         self.rejects = 0
         self.daily = {"date": "", "net_usd": 0.0, "cycles": 0}
@@ -254,7 +257,7 @@ class Engine:
     @staticmethod
     def _zero_counters() -> Dict[str, int]:
         return {"sync": 0, "signals": 0, "phantom": 0, "noalign": 0, "blocked": 0, "fired": 0,
-                "fast_move": 0, "chases": 0}
+                "fast_move": 0, "chases": 0, "maker_cancels": 0}
 
     # ================================================================ 基本
     @property
@@ -379,6 +382,8 @@ class Engine:
                     self._record_tape(sym, lt_book)
         if hl_book is None or lt_book is None:
             return
+        if active and self.resting is not None:
+            self._maker_wake.set()
         skew_ns = abs(hl_book.recv_ns - lt_book.recv_ns)
         if self.s.eval_mode != "fresh" and skew_ns > self.s.sync_ms * 1e6:
             return
@@ -483,7 +488,7 @@ class Engine:
                 "n": None if normal_bp is None else round(normal_bp, 3),
             })
         qty = pair.common_qty(s.order_usd, ref)
-        quote = make_quote(hl_book, lt_book, float(qty)) if qty is not None else None
+        quote = self._quote(sym, hl_book, lt_book, float(qty)) if qty is not None else None
         fees_bp = pair.fee_round_trip_bp
         rules = EntryRules(mode="auto", min_net_bp=s.profit_bp, require_positive_spread=False,
                            require_positive_net_to_zero=False, max_entry_bp=s.max_entry_bp)
@@ -493,6 +498,7 @@ class Engine:
             "lt_bid": lt_book.best_bid(), "lt_ask": lt_book.best_ask(),
             "basis_bp": basis_now, "normal_bp": normal_bp,
             "qty": str(qty) if qty is not None else None, "fees_bp": round(fees_bp, 3),
+            "maker": self._is_maker(),
             "views": [v.view() for v in views],
             "note": "" if quote else ("单笔金额不够这个币的最小下单量" if qty is None else "盘口深度不够这笔金额"),
         }
@@ -515,7 +521,7 @@ class Engine:
         best_mark: Optional[Mark] = None
         if lots:
             best = max(lots, key=lambda lot: lot.fill_entry_bp)
-            best_quote = make_quote(hl_book, lt_book, best.max_qty) if best.max_qty > 0 else None
+            best_quote = self._quote(sym, hl_book, lt_book, best.max_qty) if best.max_qty > 0 else None
             if best_quote is not None:
                 best_mark = mark_position(best, best_quote, fee_hl, fee_lt)
                 sym.last["close_mark"] = best_mark.view()
@@ -559,7 +565,7 @@ class Engine:
             if kind == "close":
                 assert close_lot is not None
                 if s.lag_guard:
-                    aligned_quote = make_quote(hl_book, aligned_book, close_lot.max_qty)
+                    aligned_quote = self._quote(sym, hl_book, aligned_book, close_lot.max_qty)
                     if aligned_quote is None:
                         still = False
                     elif reverse_view is not None:      # 反方向信号平仓：对齐后那个信号也要成立
@@ -573,7 +579,7 @@ class Engine:
             else:
                 assert open_view is not None and qty is not None and quote is not None
                 if s.lag_guard:
-                    aligned_quote = make_quote(hl_book, aligned_book, float(qty))
+                    aligned_quote = self._quote(sym, hl_book, aligned_book, float(qty))
                     if aligned_quote is None or \
                             not entry_view(aligned_quote, open_view.direction, fees_bp, normal_bp, rules).ok:
                         self.counters["phantom"] += 1
@@ -643,9 +649,25 @@ class Engine:
         log.info("%s：%s 只剩 %s（不到交易所 10 美元的最小下单额），并进 %s 一起平", into.symbol, small.id, small.qty_hl,
                  into.id)
 
+    def _is_maker(self, reason: str = "") -> bool:
+        """这一单的 Arcus 腿用不用 ALO 挂单。「立即全平」一律走 IOC 立刻平掉。"""
+        return self.s.arcus_order_mode == "alo" and reason != "flatten"
+
+    def _quote(self, sym: Sym, hl_book: LocalBook, lt_book: LocalBook, qty: float,
+               maker: Optional[bool] = None) -> Optional[Quote]:
+        use_maker = self._is_maker() if maker is None else maker
+        if not use_maker:
+            return make_quote(hl_book, lt_book, qty)
+        top = hl_book.top()
+        buy_px = ar_maker_price(top, sym.pair.hl, True, self.s.maker_pricing)
+        sell_px = ar_maker_price(top, sym.pair.hl, False, self.s.maker_pricing)
+        if buy_px is None or sell_px is None:
+            return None
+        return make_maker_quote(hl_book, lt_book, qty, float(buy_px), float(sell_px))
+
     def _tight(self, reason: str = "") -> bool:
-        """这一单的 Arcus 腿用不用紧限价。「立即全平」一定要平掉，不用。"""
-        return bool(self.s.tight) and reason != "flatten"
+        """这一单的 Arcus 腿用不用紧限价（仅 IOC 模式生效；「立即全平」不用）。"""
+        return bool(self.s.tight) and reason != "flatten" and not self._is_maker(reason)
 
     def _hl_slip(self, reason: str = "", excess_bp: float = 0.0) -> float:
         if not self._tight(reason):
@@ -663,15 +685,23 @@ class Engine:
                    normal_bp: Optional[float], skew_ms: float, signal_ns: int) -> Optional[Plan]:
         hl_buy = view.direction == LONG_HL
         lt_buy = view.direction == LONG_LT
-        hl_limit = self._limit(hl_book, hl_buy, float(qty), self._hl_slip("", max(0.0, view.excess_bp)))
+        maker = self._is_maker()
+        sym = self.active
+        if maker:
+            if sym is None:
+                return None
+            hl_limit = ar_maker_price(hl_book.top(), sym.pair.hl, hl_buy, self.s.maker_pricing)
+            hl_sig = hl_limit
+        else:
+            hl_limit = self._limit(hl_book, hl_buy, float(qty), self._hl_slip("", max(0.0, view.excess_bp)))
+            hl_sig = self._limit(hl_book, hl_buy, float(qty), 0.0)
         lt_limit = self._limit(lt_book, lt_buy, float(qty), self.s.slippage_bp)
-        hl_sig = self._limit(hl_book, hl_buy, float(qty), 0.0)
         lt_sig = self._limit(lt_book, lt_buy, float(qty), 0.0)
         if hl_limit is None or lt_limit is None or hl_sig is None or lt_sig is None:
             return None
         return Plan(kind="open", direction=view.direction, qty_hl=qty, qty_lt=qty, hl_buy=hl_buy, lt_buy=lt_buy,
                     hl_limit=hl_limit, lt_limit=lt_limit, ref=ref, signal_ns=signal_ns, skew_ms=skew_ms,
-                    view=view, normal_bp=normal_bp, hl_sig=float(hl_sig), lt_sig=float(lt_sig))
+                    view=view, normal_bp=normal_bp, hl_sig=float(hl_sig), lt_sig=float(lt_sig), maker=maker)
 
     def _close_plan(self, lot: Position, hl_book: LocalBook, lt_book: LocalBook, reason: str, skew_ms: float,
                     signal_ns: int, mark: Optional[Mark]) -> Optional[Plan]:
@@ -679,10 +709,18 @@ class Engine:
             return None
         hl_buy = lot.direction == LONG_LT       # Arcus 腿是空 → 买回
         lt_buy = lot.direction == LONG_HL
-        excess = max(0.0, mark.net_bp - self.s.profit_bp) if mark is not None else 0.0
-        hl_limit = self._limit(hl_book, hl_buy, float(lot.qty_hl), self._hl_slip(reason, excess))
+        maker = self._is_maker(reason)
+        sym = self.syms.get(lot.symbol)
+        if maker:
+            if sym is None:
+                return None
+            hl_limit = ar_maker_price(hl_book.top(), sym.pair.hl, hl_buy, self.s.maker_pricing)
+            hl_sig = hl_limit
+        else:
+            excess = max(0.0, mark.net_bp - self.s.profit_bp) if mark is not None else 0.0
+            hl_limit = self._limit(hl_book, hl_buy, float(lot.qty_hl), self._hl_slip(reason, excess))
+            hl_sig = self._limit(hl_book, hl_buy, float(lot.qty_hl), 0.0)
         lt_limit = self._limit(lt_book, lt_buy, float(lot.qty_lt), self.s.slippage_bp)
-        hl_sig = self._limit(hl_book, hl_buy, float(lot.qty_hl), 0.0)
         lt_sig = self._limit(lt_book, lt_buy, float(lot.qty_lt), 0.0)
         hl_mid, lt_mid = hl_book.mid(), lt_book.mid()
         if hl_limit is None or lt_limit is None or hl_sig is None or lt_sig is None or hl_mid is None or lt_mid is None:
@@ -690,7 +728,7 @@ class Engine:
         return Plan(kind="close", direction=lot.direction, qty_hl=lot.qty_hl, qty_lt=lot.qty_lt, hl_buy=hl_buy,
                     lt_buy=lt_buy, hl_limit=hl_limit, lt_limit=lt_limit, ref=(hl_mid + lt_mid) / 2.0,
                     signal_ns=signal_ns, skew_ms=skew_ms, reason=reason, lot=lot, mark=mark,
-                    hl_sig=float(hl_sig), lt_sig=float(lt_sig))
+                    hl_sig=float(hl_sig), lt_sig=float(lt_sig), maker=maker)
 
     # ================================================================ 发单前的本地检查（从源头挡单腿）
     def _margin_short(self) -> str:
@@ -742,16 +780,24 @@ class Engine:
             if not last or (now_ns - last) / 1e9 > 6.0:
                 return f"{name} 行情超过 6 秒没动静，不发单"
         sym = self.syms.get(symbol)
-        hl_limit_check = float(plan.hl_limit)
-        if sym is not None and (sym.pair.hl.lower_bound is not None or sym.pair.hl.upper_bound is not None):
-            try:
-                clamped = ar_clamp_bounds(ar_price(plan.hl_limit, sym.pair.hl, plan.hl_buy), sym.pair.hl, plan.hl_buy)
-                hl_limit_check = float(clamped)
-            except (ValueError, ArithmeticError):
-                return "Arcus 盘后限价不在可成交区间内，不发单"
         factor = self.s.depth_factor
-        if self._depth(hl_book, plan.hl_buy, hl_limit_check) < float(plan.qty_hl) * factor:
-            return "Arcus 盘口这一档的量不够（要 ≥ 下单量 × 深度倍数），不发单"
+        if plan.maker:
+            top = hl_book.top()
+            if top is None:
+                return "Arcus 盘口不可用，不挂单"
+            px = float(plan.hl_limit)
+            if (plan.hl_buy and px >= top[1]) or ((not plan.hl_buy) and px <= top[0]):
+                return "Arcus 挂单价会直接吃单，放弃这次挂单"
+        else:
+            hl_limit_check = float(plan.hl_limit)
+            if sym is not None and (sym.pair.hl.lower_bound is not None or sym.pair.hl.upper_bound is not None):
+                try:
+                    clamped = ar_clamp_bounds(ar_price(plan.hl_limit, sym.pair.hl, plan.hl_buy), sym.pair.hl, plan.hl_buy)
+                    hl_limit_check = float(clamped)
+                except (ValueError, ArithmeticError):
+                    return "Arcus 盘后限价不在可成交区间内，不发单"
+            if self._depth(hl_book, plan.hl_buy, hl_limit_check) < float(plan.qty_hl) * factor:
+                return "Arcus 盘口这一档的量不够（要 ≥ 下单量 × 深度倍数），不发单"
         if self._depth(lt_book, plan.lt_buy, float(plan.lt_limit)) < float(plan.qty_lt) * factor:
             return "Lighter 限价以内的深度不够，不发单"
         for broker in (self.hl, self.lt):
@@ -761,10 +807,84 @@ class Engine:
         return ""
 
     # ================================================================ 发单
+    def _maker_cancel_check(self, pair: Pair, plan: Plan):
+        """挂单期间实时防逆向选择：Lighter 跑偏导致无利可图、盘口漂移、行情断流或点停止时立刻返回撤单原因。"""
+        sym = self.syms[pair.symbol]
+        ar_px = float(plan.hl_limit)
+        tick = float(ar_tick_at(pair.hl, plan.hl_limit))
+
+        def check() -> str:
+            if self._stop.is_set():
+                return "程序正在停止"
+            if self.state not in (RUNNING, DRAINING):
+                return "已停止"
+            if plan.kind == "open" and self.state != RUNNING:
+                return "有序退出中"
+            if not self._feeds_fresh():
+                return "行情断流"
+            hl_book, lt_book = self._books(sym)
+            if hl_book is None or lt_book is None or hl_book.top() is None or lt_book.top() is None:
+                return "盘口不可用"
+            buf = self.s.maker_cancel_bp
+            lt_px = lt_book.buy_avg(float(plan.qty_lt)) if plan.lt_buy else lt_book.sell_avg(float(plan.qty_lt))
+            if lt_px is None:
+                return "Lighter 深度不够"
+            if plan.kind == "open":
+                ref = (ar_px + lt_px) / 2.0
+                if ref <= 0:
+                    return "参考价异常"
+                entry = ((ar_px - lt_px) if plan.direction == LONG_LT else (lt_px - ar_px)) / ref * 1e4
+                lt_mid = lt_book.mid() or lt_px
+                opp_lt = lt_book.sell_avg(float(plan.qty_lt)) if plan.direction == LONG_LT else lt_book.buy_avg(float(plan.qty_lt))
+                lt_exit = max(0.0, ((lt_mid - opp_lt) if plan.direction == LONG_LT else (opp_lt - lt_mid))) / ref * 1e4 if opp_lt else 0.0
+                normal = sym.basis.median()
+                if normal is not None:
+                    net_now = entry - lt_exit - pair.fee_round_trip_bp - (normal if plan.direction == LONG_LT else -normal)
+                    if net_now < self.s.profit_bp - buf:
+                        return f"对冲净利降到 {net_now:.2f}bp"
+            elif plan.lot is not None:
+                lot = plan.lot
+                if plan.reason == "reverse_signal":
+                    rev_dir = LONG_HL if lot.direction == LONG_LT else LONG_LT
+                    ref = (ar_px + lt_px) / 2.0
+                    entry = ((ar_px - lt_px) if rev_dir == LONG_LT else (lt_px - ar_px)) / ref * 1e4
+                    lt_mid = lt_book.mid() or lt_px
+                    opp_lt = lt_book.sell_avg(float(plan.qty_lt)) if rev_dir == LONG_LT else lt_book.buy_avg(float(plan.qty_lt))
+                    lt_exit = max(0.0, ((lt_mid - opp_lt) if rev_dir == LONG_LT else (opp_lt - lt_mid))) / ref * 1e4 if opp_lt else 0.0
+                    normal = sym.basis.median()
+                    if normal is not None:
+                        net_now = entry - lt_exit - pair.fee_round_trip_bp - (normal if rev_dir == LONG_LT else -normal)
+                        if net_now < self.s.profit_bp - buf:
+                            return f"反向信号回落到 {net_now:.2f}bp"
+                else:
+                    qty_hl, qty_lt = float(lot.qty_hl), float(lot.qty_lt)
+                    gross = gross_usd(lot.direction, qty_hl, qty_lt, lot.hl_px, lot.lt_px, ar_px, lt_px)
+                    close_fee = float(pair.fee_hl) * ar_px * qty_hl + float(pair.fee_lt) * lt_px * qty_lt
+                    notional = lot.notional
+                    net_bp = ((gross - lot.open_fee_usd - close_fee) / notional * 1e4) if notional > 0 else 0.0
+                    if net_bp < self.s.profit_bp - buf:
+                        return f"平仓净利降到 {net_bp:.2f}bp"
+            bid, ask = hl_book.top()
+            if plan.hl_buy and bid >= ar_px + 2 * tick - 1e-12:
+                return "Arcus 买盘已上移，撤单重挂"
+            if (not plan.hl_buy) and ask <= ar_px - 2 * tick + 1e-12:
+                return "Arcus 卖盘已下移，撤单重挂"
+            return ""
+
+        return check
+
     def _launch(self, plan: Plan) -> Tuple[asyncio.Future, Optional[asyncio.Future], float]:
         pair = self.syms[plan.lot.symbol if plan.lot else self.s.symbol].pair
         reduce_only = plan.kind == "close"
-        t_hl = asyncio.ensure_future(self.hl.place_ioc(pair, plan.hl_buy, plan.qty_hl, plan.hl_limit, reduce_only))
+        if plan.maker:
+            self.resting = {"kind": plan.kind, "side": "买" if plan.hl_buy else "卖", "qty": str(plan.qty_hl),
+                            "px": str(plan.hl_limit), "since": time.time()}
+            t_hl = asyncio.ensure_future(self.hl.place_maker(
+                pair, plan.hl_buy, plan.qty_hl, plan.hl_limit, reduce_only,
+                self.s.maker_timeout_ms, self._maker_cancel_check(pair, plan), self._maker_wake,
+            ))
+        else:
+            t_hl = asyncio.ensure_future(self.hl.place_ioc(pair, plan.hl_buy, plan.qty_hl, plan.hl_limit, reduce_only))
         t_lt = None
         if self._both_legs(plan.reason):
             t_lt = asyncio.ensure_future(self.lt.place_ioc(pair, plan.lt_buy, plan.qty_lt, plan.lt_limit, reduce_only))
@@ -806,6 +926,7 @@ class Engine:
         try:
             if t_lt is None:          # hl_first：Arcus 成交了，再按它的实际成交量发 Lighter
                 hl_res = await t_hl
+                self.resting = None
                 legs.append(hl_res)
                 self.lt.hint_elapsed(hl_res.done_ms)
                 if hl_res.definitive and hl_res.filled_qty > 0:
@@ -839,6 +960,7 @@ class Engine:
             await self._halt(f"下单流程里程序出错（{type(error).__name__}），两家的成交情况不确定", pair,
                              [self._leg_dict(pair, leg, plan.kind) for leg in legs])
         finally:
+            self.resting = None
             self.busy = False
             self._last_trade_at = time.time()
             self.cooldown_until = max(self.cooldown_until, time.time() + self.s.cooldown_ms / 1000.0)
@@ -876,7 +998,8 @@ class Engine:
                            "skew_ms": round(plan.skew_ms, 2), "legs": dicts}
         self.store.event("order", symbol=pair.symbol, action=plan.kind, direction=plan.direction, reason=plan.reason,
                          fire_ms=round(fire_ms, 2), skew_ms=round(plan.skew_ms, 2),
-                         exec_mode="both" if self._both_legs(plan.reason) else "hl_first", tight=self._tight(plan.reason),
+                         exec_mode="alo_first" if plan.maker else "hl_first", tight=self._tight(plan.reason),
+                         maker=plan.maker,
                          sig={"hl": plan.hl_sig, "lt": plan.lt_sig},
                          signal=plan.view.view() if plan.view else None, mark=plan.mark.view() if plan.mark else None,
                          normal_bp=plan.normal_bp, hl_lag_p50=round(self.lag.p50), legs=dicts)
@@ -906,8 +1029,14 @@ class Engine:
                 else:
                     self._note(f"下单被拒（两边都没成交，没有留下仓位）：{detail}", "error")
             else:
-                log.info("%s %s：%s，什么都没发生", pair.symbol, "开仓" if plan.kind == "open" else "平仓",
-                         "Arcus 按信号价没成交，这一单作废" if self._tight(plan.reason) else "两条腿都没成交")
+                if plan.maker:
+                    self.counters["maker_cancels"] += 1
+                    why = next((d.get("detail") for d in dicts if d.get("detail")), "未成交已撤")
+                    log.info("%s %s：Arcus ALO 挂单未成交（%s），未发 Lighter", pair.symbol,
+                             "开仓" if plan.kind == "open" else "平仓", why)
+                else:
+                    log.info("%s %s：%s，什么都没发生", pair.symbol, "开仓" if plan.kind == "open" else "平仓",
+                             "Arcus 按信号价没成交，这一单作废" if self._tight(plan.reason) else "两条腿都没成交")
             return
         self.rejects = 0
         dust = self.s.dust_usd
@@ -1313,6 +1442,7 @@ class Engine:
         if self.state == HALTED:
             return "已经是异常停机状态"
         self.state = self.desired = STOPPED
+        self._maker_wake.set()
         self.save_state()
         return f"已停止：不再开仓也不再平仓。手里的 {len(self.lots)} 单留着（两边对冲着）" if self.lots else "已停止"
 
@@ -1321,10 +1451,12 @@ class Engine:
             return "异常停机中：先处理并点「重新核对」"
         if not self.lots:
             self.state = self.desired = STOPPED
+            self._maker_wake.set()
             self.save_state()
             return "手里没有仓位，已停止"
         if self.state == RUNNING:
             self.state = self.desired = DRAINING
+            self._maker_wake.set()
             self.save_state()
             return f"开始有序退出：不再开仓，{len(self.lots)} 单按利润门槛一单一单平，平完自动停"
         return await self.start(DRAINING)
@@ -1338,6 +1470,7 @@ class Engine:
             return "已经在全部平仓了"
         self.state = FLATTENING
         self.desired = STOPPED
+        self._maker_wake.set()
         self.save_state()
         job = asyncio.ensure_future(self._flatten_loop())
         self._jobs.add(job)
@@ -1541,6 +1674,7 @@ class Engine:
         if self.state != HALTED:
             self.state = STOPPED
         self._stop.set()
+        self._maker_wake.set()
         deadline = time.monotonic() + 20
         while self._jobs and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
@@ -1581,8 +1715,11 @@ class Engine:
                 bid, ask = lt_book.top()
                 spread_l = (ask - bid) / ((ask + bid) / 2) * 1e4
             ref = self._ref_price(sym)
+            maker = self._is_maker()
             rows.append({
-                "symbol": symbol, "category": pair.hl.category, "fee_label": pair.hl.fee_label,
+                "symbol": symbol, "category": pair.hl.category,
+                "fee_label": pair.hl.maker_fee_label if maker else pair.hl.fee_label,
+                "maker": maker,
                 "bounds": None if pair.hl.lower_bound is None and pair.hl.upper_bound is None
                 else [str(pair.hl.lower_bound) if pair.hl.lower_bound is not None else None,
                       str(pair.hl.upper_bound) if pair.hl.upper_bound is not None else None],
@@ -1590,7 +1727,7 @@ class Engine:
                 "spread_e_bp": None if spread_e is None else round(spread_e, 2),
                 "spread_l_bp": None if spread_l is None else round(spread_l, 2),
                 "cost_bp": None if spread_e is None or spread_l is None
-                else round(spread_e + spread_l + pair.fee_round_trip_bp, 2),
+                else round((spread_l if maker else spread_e + spread_l) + pair.fee_round_trip_bp, 2),
                 "basis": sym.basis.summary(), "sync_per_min": round(sym.n_sync / minutes, 1),
                 "min_usd": round(pair.min_order_usd(ref), 1) if ref else None, "price": round(ref, 6) if ref else None,
                 "max_leverage": min(pair.hl.max_leverage, pair.lt.max_leverage),
@@ -1621,13 +1758,17 @@ class Engine:
         tips: List[str] = []
         sym = self.active
         if sym is not None and sym.pair.fee_round_trip_bp > 5.0:
-            tips.append(f"⚠️ 当前币种 {sym.pair.symbol} 往返手续费 {sym.pair.fee_round_trip_bp:.2f}bp（Arcus {sym.pair.hl.category or ''} 吃单 "
-                        f"{sym.pair.hl.fee_label}/边）。股票 / 指数 / 商品类是 2.25bp/边，比加密类便宜一半")
+            tips.append(f"⚠️ 当前币种 {sym.pair.symbol} 往返手续费 {sym.pair.fee_round_trip_bp:.2f}bp（Arcus {sym.pair.hl.category or ''} "
+                        f"{'挂单 ' + sym.pair.hl.maker_fee_label if self._is_maker() else '吃单 ' + sym.pair.hl.fee_label}/边）。"
+                        "股票 / 指数 / 商品类挂单 0 费率，比加密类划算很多")
+        elif sym is not None and not self._is_maker() and sym.pair.fee_round_trip_bp >= 4.0:
+            tips.append(f"💡 当前为双吃单 IOC 模式（往返手续费 {sym.pair.fee_round_trip_bp:.2f}bp），"
+                        "切换「Arcus 挂单 0 费率 (ALO)」可把股票类往返手续费降到 0bp")
         if self.lag.count >= 20 and self.lag.p50 > 150:
             tips.append(f"🌐 Arcus 行情延迟 P50={self.lag.p50:.0f}ms 偏高（含两边时钟偏差），服务器放在东京 / 亚洲机房可明显减少滑点与踏空")
         if self.s.profit_bp < 0 and self.s.order_usd >= 80:
             tips.append(f"💡 当前「每单利润」为负数 ({self.s.profit_bp:g}bp) 且单笔较大 (${self.s.order_usd:g})，若磨损偏高建议调回 +0.5 ~ +1.5bp")
-        if avg_slip is not None and avg_slip > 1.5 and not self.s.smart_tight and not self.s.tight:
+        if not self._is_maker() and avg_slip is not None and avg_slip > 1.5 and not self.s.smart_tight and not self.s.tight:
             tips.append(f"🎯 实测平均开仓滑点损耗 {avg_slip:.2f}bp，建议开启「Arcus 紧限价」锁定利润")
         if self.s.eval_mode == "sync" and sym is not None and sym.n_sync < 20 and (time.time() - self.started_at) > 120:
             tips.append("⚡ 当前严格同步窗口命中的机会较少，建议把评估模式切回「fresh」")
@@ -1666,7 +1807,7 @@ class Engine:
             for lot in self.lots:
                 mark = None
                 if hl_book is not None and lt_book is not None and lot.max_qty > 0:
-                    quote = make_quote(hl_book, lt_book, lot.max_qty)
+                    quote = self._quote(sym, hl_book, lt_book, lot.max_qty)
                     if quote is not None:
                         mark = mark_position(lot, quote, fee_hl, fee_lt)
                         total_net += mark.net_usd
@@ -1693,7 +1834,8 @@ class Engine:
         return {
             "now": beijing(now), "mode": self.mode, "live": self.live, "connected": self.connected,
             "state": self.state, "state_text": STATE_TEXT[self.state], "halt_reason": self.halt_reason,
-            "symbol": self.s.symbol, "busy": self.busy, "units": len(self.lots), "max_units": self.s.max_units,
+            "symbol": self.s.symbol, "busy": self.busy, "resting": self.resting,
+            "units": len(self.lots), "max_units": self.s.max_units,
             "blocked": self.opening_blocked(), "block_note": self.block_note,
             "baseline": baseline, "market": market, "position": position, "lots": lots_view,
             "counters": self.counters, "calibration": self.calibration(),

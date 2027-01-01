@@ -112,7 +112,7 @@ def cancel_message(*, address: str, account_index: int, ct: int, market_id: int,
             raise ValueError("客户单号只能是 1~36 位字母数字 _ -")
         return (f'{{"ad":"{address.lower()}","ai":{int(account_index)},"c":"{client_id}","ct":{int(ct)},'
                 f'"m":{int(market_id)},"op":{OP_CANCEL}{sid},"v":1}}')
-    if not re.match(r"^[0-9a-fA-F]{1,64}$", order_id or ""):
+    if not re.match(r"^[A-Za-z0-9_-]{1,64}$", order_id or ""):
         raise ValueError("订单号格式不对")
     return (f'{{"ad":"{address.lower()}","ai":{int(account_index)},"ct":{int(ct)},"id":"{order_id}",'
             f'"m":{int(market_id)},"op":{OP_CANCEL}{sid},"v":1}}')

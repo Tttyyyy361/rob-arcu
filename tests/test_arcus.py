@@ -114,6 +114,15 @@ class ArcusClassifyTest(unittest.TestCase):
         self.assertEqual(order_outcome(legacy_miss, Decimal("0.5"))[0], UNFILLED)
         self.assertTrue(trust_push(legacy_miss))
 
+        cross_miss = {**ioc_miss, "rejectionReason": "POST_ONLY_WOULD_CROSS"}
+        self.assertEqual(order_outcome(cross_miss, Decimal("0.5"))[0], UNFILLED)
+        self.assertTrue(trust_push(cross_miss))
+
+        cancel_zero = {"status": "CANCELED", "originalSize": "0.5", "filledSize": "0", "remainingSize": "0.5"}
+        self.assertEqual(order_outcome(cancel_zero, Decimal("0.5"))[0], UNFILLED)
+        self.assertTrue(trust_push(cancel_zero))
+        self.assertFalse(trust_push({**cancel_zero, "cancelReason": "MODIFY_CANCELED"}))
+
         rejected = {**ioc_miss, "rejectionReason": "UNDERCOLLATERALIZED"}
         self.assertEqual(order_outcome(rejected, Decimal("0.5"))[0], REJECTED)
         self.assertFalse(trust_push(rejected))
@@ -195,7 +204,7 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.pairs = {"NVDA": self.pair}
         self.state = {
             "leverage": 1, "isolated": False, "orders": {}, "fills": [], "positions": {},
-            "mode": "ws_push_fill", "seen_ws": [], "seen_rest": [], "set_lev_calls": 0,
+            "mode": "ws_push_fill", "seen_ws": [], "seen_rest": [], "seen_cancels": [], "set_lev_calls": 0,
         }
         app = web.Application()
         app.add_routes([
@@ -228,6 +237,11 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
         return web.json_response({"freeCollateral": "420.5", "equity": "500.25"})
 
     async def _cancel(self, req):
+        body = await req.json()
+        self.state["seen_cancels"].append(("rest", body))
+        oid = body.get("orderId")
+        if oid and oid in self.state["orders"] and self.state["orders"][oid]["status"] in ("OPEN", "PARTIALLY_FILLED"):
+            self.state["orders"][oid]["status"] = "CANCELED"
         return web.json_response({"status": "CANCEL_ACKNOWLEDGED"}, status=202)
 
     async def _leverages(self, req):
@@ -291,13 +305,31 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
             if data.get("type") == "subscribe" and data.get("channel") == "orders":
                 await ws.send_json({"type": "subscribed", "channel": "orders", "id": ADDR.lower(),
                                     "accountIndex": 0, "contents": []})
+            elif data.get("type") == "post" and data["request"]["type"] == "cancelOrder":
+                payload = data["request"]["payload"]
+                self.state["seen_cancels"].append(("ws", payload))
+                oid = payload.get("orderId") or ""
+                await ws.send_json({"method": "cancelOrder", "id": data["id"], "status": 202,
+                                    "result": {"orderId": oid, "status": "CANCEL_ACKNOWLEDGED"}})
+                row = self.state["orders"].get(oid)
+                if row is not None and row["status"] in ("OPEN", "PARTIALLY_FILLED"):
+                    if self.state["mode"] == "maker_cancel_race_filled":
+                        row["status"] = "FILLED"
+                        row["filledSize"] = row["originalSize"]
+                        row["remainingSize"] = "0"
+                        row["avgFillPrice"] = row["price"]
+                    else:
+                        row["status"] = "CANCELED"
+                    await ws.send_json({"type": "channel_data", "channel": "orders", "id": ADDR.lower(),
+                                        "accountIndex": 0, "contents": dict(row)})
             elif data.get("type") == "post" and data["request"]["type"] == "placeOrder":
                 payload = data["request"]["payload"]
                 self.state["seen_ws"].append(data["request"])
                 oid = f"wsord{len(self.state['seen_ws'])}"
                 await ws.send_json({"method": "placeOrder", "id": data["id"], "status": 202,
                                     "result": {"orderId": oid, "status": "ACK"}})
-                if self.state["mode"] == "ws_push_fill":
+                mode = self.state["mode"]
+                if mode == "ws_push_fill":
                     await ws.send_json({
                         "type": "channel_data", "channel": "orders", "id": ADDR.lower(), "accountIndex": 0,
                         "contents": {"orderId": oid, "clientId": payload["clientId"], "marketId": 28,
@@ -305,7 +337,7 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
                                      "originalSize": payload["quantity"], "filledSize": payload["quantity"],
                                      "remainingSize": "0", "avgFillPrice": "135.55"},
                     })
-                elif self.state["mode"] == "ws_push_miss":
+                elif mode == "ws_push_miss":
                     await ws.send_json({
                         "type": "channel_data", "channel": "orders", "id": ADDR.lower(), "accountIndex": 0,
                         "contents": {"orderId": oid, "clientId": payload["clientId"], "marketId": 28,
@@ -314,6 +346,31 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
                                      "originalSize": payload["quantity"], "filledSize": "0",
                                      "remainingSize": payload["quantity"]},
                     })
+                elif mode == "maker_cross_reject":
+                    await ws.send_json({
+                        "type": "channel_data", "channel": "orders", "id": ADDR.lower(), "accountIndex": 0,
+                        "contents": {"orderId": oid, "clientId": payload["clientId"], "marketId": 28,
+                                     "side": payload["orderSide"], "status": "REJECTED",
+                                     "rejectionReason": "POST_ONLY_WOULD_CROSS",
+                                     "originalSize": payload["quantity"], "filledSize": "0",
+                                     "remainingSize": payload["quantity"]},
+                    })
+                elif mode in ("maker_rest_cancel", "maker_cancel_race_filled"):
+                    row = {"orderId": oid, "clientId": payload["clientId"], "marketId": 28,
+                           "side": payload["orderSide"], "status": "OPEN", "price": payload["price"],
+                           "originalSize": payload["quantity"], "filledSize": "0",
+                           "remainingSize": payload["quantity"]}
+                    self.state["orders"][oid] = row
+                    await ws.send_json({"type": "channel_data", "channel": "orders", "id": ADDR.lower(),
+                                        "accountIndex": 0, "contents": dict(row)})
+                elif mode == "maker_partial_then_cancel":
+                    row = {"orderId": oid, "clientId": payload["clientId"], "marketId": 28,
+                           "side": payload["orderSide"], "status": "PARTIALLY_FILLED", "price": payload["price"],
+                           "originalSize": payload["quantity"], "filledSize": "0.2",
+                           "remainingSize": "0.3", "avgFillPrice": payload["price"]}
+                    self.state["orders"][oid] = row
+                    await ws.send_json({"type": "channel_data", "channel": "orders", "id": ADDR.lower(),
+                                        "accountIndex": 0, "contents": dict(row)})
         return ws
 
     async def test_ws_session_order_push_confirm_leverage_balance_positions_fees(self):
@@ -375,6 +432,55 @@ class ArcusBrokerFlowTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BrokerError) as caught:
             await broker.start()
         self.assertIn("填成了公钥", str(caught.exception))
+
+    async def test_maker_alo_fill_cross_reject_cancel_partial_and_race(self):
+        cfg = ArcusConfig(address=ADDR, account_index=0, api_signing_key=RFC_SEED, use_ws_order=True)
+        broker = ArcusBroker(cfg, self.pairs, rest_url=self.rest_url, ws_url=self.ws_url, keepalive_sec=0,
+                             resolve_sec=2.0, poll_after_sec=0.05, poll_every_sec=0.05)
+        await broker.start()
+        self.addAsyncCleanup(broker.stop)
+        for _ in range(30):
+            if broker._ws and broker._ws.orders_ready:
+                break
+            await asyncio.sleep(0.02)
+
+        # 1. ALO 全成交（确认 payload 是 timeInForce=ALO）
+        self.state["mode"] = "ws_push_fill"
+        r1 = await broker.place_maker(self.pair, False, Decimal("0.5"), Decimal("135.55"), False, timeout_ms=1000)
+        self.assertEqual((r1.status, r1.filled_qty, r1.avg_px), (FILLED, Decimal("0.5"), 135.55))
+        self.assertEqual(self.state["seen_ws"][-1]["payload"]["timeInForce"], "ALO")
+
+        # 2. ALO 会吃单被拒 (POST_ONLY_WOULD_CROSS) -> UNFILLED，不算硬拒单
+        self.state["mode"] = "maker_cross_reject"
+        r2 = await broker.place_maker(self.pair, True, Decimal("0.5"), Decimal("135.55"), False, timeout_ms=1000)
+        self.assertEqual((r2.status, r2.filled_qty, broker.stats["maker_cross_rejects"]), (UNFILLED, Decimal(0), 1))
+
+        # 3. 挂单期间由 wake_event 触发防逆向撤单 -> 立即发 WS cancelOrder 并确认 CANCELED
+        self.state["mode"] = "maker_rest_cancel"
+        wake = asyncio.Event()
+        flag = {"cancel": ""}
+
+        async def trigger_cancel():
+            await asyncio.sleep(0.04)
+            flag["cancel"] = "对冲净利降到 -0.8bp"
+            wake.set()
+
+        asyncio.create_task(trigger_cancel())
+        r3 = await broker.place_maker(self.pair, False, Decimal("0.5"), Decimal("135.56"), False, timeout_ms=5000,
+                                      should_cancel=lambda: flag["cancel"], wake_event=wake)
+        self.assertEqual((r3.status, r3.filled_qty), (UNFILLED, Decimal(0)))
+        self.assertIn("对冲净利降到 -0.8bp", r3.detail)
+        self.assertEqual(self.state["seen_cancels"][-1][0], "ws")
+
+        # 4. 部分成交推送 -> 不等超时，立刻撤剩余并按订单号核对返回 PARTIAL 0.2
+        self.state["mode"] = "maker_partial_then_cancel"
+        r4 = await broker.place_maker(self.pair, False, Decimal("0.5"), Decimal("135.56"), False, timeout_ms=5000)
+        self.assertEqual((r4.status, r4.filled_qty, r4.avg_px), (PARTIAL, Decimal("0.2"), 135.56))
+
+        # 5. 超时撤单时刚好先全部成交（竞态） -> 如实返回 FILLED，不漏对冲！
+        self.state["mode"] = "maker_cancel_race_filled"
+        r5 = await broker.place_maker(self.pair, False, Decimal("0.5"), Decimal("135.56"), False, timeout_ms=80)
+        self.assertEqual((r5.status, r5.filled_qty), (FILLED, Decimal("0.5")))
 
 
 if __name__ == "__main__":

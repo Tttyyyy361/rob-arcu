@@ -180,10 +180,10 @@ class Quote:
         return (self.lt_sell - self.hl_buy) / self.ref * 1e4
 
     def exit_cross_bp(self, direction: str) -> float:
-        """这个方向的仓位「立即平仓」要付的穿价（两腿相对各自中间价的吃单损失）。"""
+        """这个方向的仓位「立即平仓」要付的穿价（两腿相对各自中间价的吃单损失；挂单腿不跨盘口按 0 算，不倒扣）。"""
         if direction == LONG_LT:   # 平仓 = 卖 Lighter、买回 Arcus
-            return ((self.lt_mid - self.lt_sell) + (self.hl_buy - self.hl_mid)) / self.ref * 1e4
-        return ((self.hl_mid - self.hl_sell) + (self.lt_buy - self.lt_mid)) / self.ref * 1e4
+            return (max(0.0, self.lt_mid - self.lt_sell) + max(0.0, self.hl_buy - self.hl_mid)) / self.ref * 1e4
+        return (max(0.0, self.hl_mid - self.hl_sell) + max(0.0, self.lt_buy - self.lt_mid)) / self.ref * 1e4
 
     def close_prices(self, direction: str) -> Tuple[float, float]:
         """平掉这个方向的仓位，现在两腿的可成交均价：(Arcus 腿, Lighter 腿)。"""
@@ -213,6 +213,24 @@ def make_quote(hl: LocalBook, lt: LocalBook, qty: float) -> Optional[Quote]:
     return Quote(
         qty=qty, ref=ref, hl_mid=hl_mid, lt_mid=lt_mid,
         hl_buy=hl_buy, hl_sell=hl_sell, lt_buy=lt_buy, lt_sell=lt_sell,
+        basis_bp=(hl_mid - lt_mid) / ref * 1e4,
+    )
+
+
+def make_maker_quote(hl: LocalBook, lt: LocalBook, qty: float, hl_buy_px: float, hl_sell_px: float) -> Optional[Quote]:
+    """Arcus 挂单（ALO）+ Lighter 吃单（IOC）报价：Arcus 用挂单价，Lighter 仍按数量吃盘口。"""
+    hl_mid, lt_mid = hl.mid(), lt.mid()
+    if hl_mid is None or lt_mid is None or qty <= 0 or hl_buy_px <= 0 or hl_sell_px <= 0:
+        return None
+    ref = (hl_mid + lt_mid) / 2.0
+    if ref <= 0:
+        return None
+    lt_buy, lt_sell = lt.buy_avg(qty), lt.sell_avg(qty)
+    if lt_buy is None or lt_sell is None:
+        return None
+    return Quote(
+        qty=qty, ref=ref, hl_mid=hl_mid, lt_mid=lt_mid,
+        hl_buy=hl_buy_px, hl_sell=hl_sell_px, lt_buy=lt_buy, lt_sell=lt_sell,
         basis_bp=(hl_mid - lt_mid) / ref * 1e4,
     )
 

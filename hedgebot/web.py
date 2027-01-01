@@ -245,7 +245,7 @@ a.dl{color:#8cc8ff;text-decoration:none;margin-right:16px}a.dl:hover{text-decora
 
 <section>
 <h2>② 策略与极速执行</h2>
-<label>做哪个币（股票 / 指数类 Arcus 吃单 2.25bp/边，加密类 4.5bp/边）</label><select data-k="symbol" id="k-symbol"></select>
+<label>做哪个币（股票 / 指数类：Arcus 挂单 ALO <b>0 费率</b>，吃单 IOC 2.25bp/边）</label><select data-k="symbol" id="k-symbol"></select>
 <div id="sym-info" class="note"></div>
 <div class="row">
 <div><label>每单利润（bp，1bp = 0.01%）</label><input data-k="profit_bp" inputmode="decimal"></div>
@@ -260,7 +260,27 @@ a.dl{color:#8cc8ff;text-decoration:none;margin-right:16px}a.dl:hover{text-decora
 <label>Arcus 手续费返还（%，没有就填 0；只用来算利润，不影响下单）</label><input data-k="fee_rebate_pct" inputmode="decimal">
 
 <div class="turbo">
-<h3>⚡ 极速执行</h3>
+<h3>⚡ 极速执行 &amp; Arcus 挂单（0 费率）</h3>
+<div class="row">
+  <div>
+    <label>Arcus 下单模式</label>
+    <select data-k="arcus_order_mode">
+      <option value="alo">Arcus 挂单 0 费率（ALO Post-Only，成交后再吃 Lighter · 股票往返 0bp）</option>
+      <option value="ioc">Arcus 吃单极速（IOC 紧限价，成交后再吃 Lighter · 股票往返 4.5bp）</option>
+    </select>
+  </div>
+  <div>
+    <label>挂单定价策略（ALO 模式生效）</label>
+    <select data-k="maker_pricing">
+      <option value="penny">抢第一顺位（盘口差 ≥ 2 tick 自动内插 1 tick 排最前，1 tick 则贴盘口）</option>
+      <option value="top">严格贴买一 / 卖一（不内插，点差更厚、排队略慢）</option>
+    </select>
+  </div>
+</div>
+<div class="row">
+  <div><label>挂单超时自动撤单（毫秒，建议 1500~5000）</label><input data-k="maker_timeout_ms" inputmode="numeric"></div>
+  <div><label>防逆向撤单缓冲（bp，Lighter 跑偏导致净利低于 门槛−它 立即撤单）</label><input data-k="maker_cancel_bp" inputmode="decimal"></div>
+</div>
 <div class="row">
   <div>
     <label>信号捕捉模式</label>
@@ -275,7 +295,7 @@ a.dl{color:#8cc8ff;text-decoration:none;margin-right:16px}a.dl:hover{text-decora
   </div>
 </div>
 <label><input type="checkbox" data-k="hl_ws_order"><b>Arcus WebSocket 会话模式下单</b>（默认开：签名绑定连接、少一次往返，同一连接收成交推送；断线自动回退 REST）</label>
-<label><input type="checkbox" data-k="smart_tight"><b>智能动态紧限价</b>（紧限价下自动利用超出目标利润的缓冲空间，大幅降低踏空率并锁住目标利润）</label>
+<label><input type="checkbox" data-k="smart_tight"><b>智能动态紧限价</b>（仅 IOC 模式生效：自动利用超出目标利润的缓冲空间，降低踏空率）</label>
 <label><input type="checkbox" data-k="lt_chase_retry"><b>Lighter 第二腿自动追补</b>（Arcus 成交后若 Lighter 没成 / 只成一部分，立即按 2 倍限价保护补 1 次；还补不齐就停机）</label>
 <label><input type="checkbox" data-k="fetch_actual_fees"><b>后台回填 Arcus 真实手续费</b>（不影响下单速度，把估算的手续费换成交易所实际扣的）</label>
 </div>
@@ -551,8 +571,9 @@ function render(d) {
     const fe = (e.feeds || {}).arcus || {};
     const wsTxt = hb.ws_order_connected ? '<span class="ok">Arcus WS 会话通道已连</span>' : (hb.ws_order_enabled ? '<span class="amber">WS 连接中（REST 备用）</span>' : 'REST 通道');
     const pushTxt = hb.mode === 'live' ? (hb.orders_push ? ' · 成交推送 <span class="ok">已订阅</span>' : ' · 成交推送 <span class="amber">未就绪（轮询兜底）</span>') : '';
+    const mkTxt = s.arcus_order_mode === 'alo' ? ` · <span class="pill g">ALO 挂单模式</span>（挂 ${hb.maker_orders || 0} / 成 ${hb.maker_fills || 0} / 撤 ${hb.maker_cancels || 0}）` : ' · <span class="pill b">IOC 吃单模式</span>';
     const feedTxt = fe.connected ? '行情已连' : '<span class="amber">行情连接中</span>';
-    rows.push(['通道状态', `${wsTxt}（WS ${hb.ws_orders || 0} / REST ${hb.rest_orders || 0}，推送确认 ${hb.push_confirms || 0} / 轮询确认 ${hb.poll_confirms || 0}）${pushTxt} · ${feedTxt}` + (hb.clock_rtt_ms ? ` · 到 Arcus RTT ${hb.clock_rtt_ms}ms` : '') + (lb.tier ? ` · Lighter 档位 <b>${esc(lb.tier)}</b>` : '')]);
+    rows.push(['通道状态', `${wsTxt}（WS ${hb.ws_orders || 0} / REST ${hb.rest_orders || 0}，推送确认 ${hb.push_confirms || 0} / 轮询确认 ${hb.poll_confirms || 0}）${pushTxt}${mkTxt} · ${feedTxt}` + (hb.clock_rtt_ms ? ` · 到 Arcus RTT ${hb.clock_rtt_ms}ms` : '') + (lb.tier ? ` · Lighter 档位 <b>${esc(lb.tier)}</b>` : '')]);
   }
   if (a && a.at) {
     if (a.error) rows.push(['验证结果', `<span class="${a.ok ? '' : 'bad'}">${esc(a.error)}</span>`]);
@@ -582,7 +603,8 @@ function render(d) {
   if (st === 'halted') halt.textContent = `异常停机：${e.halt_reason}\n\n脚本已经自己停下，不会再开仓也不会再平仓。\n处理办法：到两家交易所把 ${e.symbol} 两边弄成数量相等、方向相反（或者两边都平掉），然后点上面的「重新核对」。核对通过后再点「启动」。`
     + (e.real && e.real.text ? `\n\n最新读到的真实持仓（${e.real.at}）：${e.real.text}` : '');
   // ---- 实时体检 & 卡片
-  $('blocked').innerHTML = e.blocked ? `现在不开新单：${esc(e.blocked)}` : (e.block_note ? `上一次信号没发单：${esc(e.block_note)}` : '<span class="ok">在等信号</span>');
+  const restTxt = e.resting ? `<span class="amber">⏳ 挂单中：Arcus ${esc(e.resting.side)} ${esc(e.resting.qty)} @ ${esc(e.resting.px)}（${e.resting.kind === 'open' ? '开仓' : '平仓'}，等成交或防逆向撤单）</span>` : '';
+  $('blocked').innerHTML = restTxt || (e.blocked ? `现在不开新单：${esc(e.blocked)}` : (e.block_note ? `上一次信号没发单：${esc(e.block_note)}` : '<span class="ok">在等信号</span>'));
   const diag = e.diagnostics || {}, tips = diag.tips || [];
   $('diag-tips').classList.toggle('hide', !tips.length);
   $('diag-tips').innerHTML = tips.map(x => `<div>${esc(x)}</div>`).join('');
@@ -603,7 +625,7 @@ function render(d) {
     ['信号→发单 / 行情延迟', `${lat.fire_ms_p50 ?? '–'}ms · Arcus ${lat.hl_lag_p50}ms`],
     ['样本 / 信号 / 发单', `${c.sync} / ${c.signals} / ${c.fired}`],
     ['假信号 / 拦截 / 追补', `${c.phantom} / ${c.blocked} / ${c.chases || 0}`],
-    ['作废 / 异常停机', `${t.misses} / ${t.halts}`],
+    ['挂单撤单 / 作废 / 停机', `${c.maker_cancels || 0} / ${t.misses} / ${t.halts}`],
   ].concat(lt.rest_limit ? [['Lighter 限频（近 1 分）', `请求 ${lt.requests_1m}/${lt.rest_limit} · 下单 ${lt.orders_1m}/${lt.tx_limit}`]] : [])
    .map(([k, v]) => `<div class="card"><span>${k}</span><b>${v}</b></div>`).join('');
   renderChart(e.basis_chart || []);
@@ -627,12 +649,12 @@ function render(d) {
     + e.overview.map(o => {
       const b = o.basis || {};
       const cheap = o.category && o.category !== 'CRYPTO';
-      const badge = `<span class="pill ${cheap ? 'g' : 'r'}">${esc(o.category || '?')} ${esc(o.fee_label || '')}</span>` + (o.bounds ? ' <span class="pill b">盘后限价区间</span>' : '');
+      const badge = `<span class="pill ${cheap ? 'g' : 'r'}">${esc(o.category || '?')} ${o.maker ? '挂' : '吃'} ${esc(o.fee_label || '')}</span>` + (o.bounds ? ' <span class="pill b">盘后限价区间</span>' : '');
       return `<tr><td><b>${esc(o.symbol)}</b></td><td>${badge}</td><td>${o.price ?? '–'}</td><td>${num(o.spread_e_bp)}</td><td>${num(o.spread_l_bp)}</td><td>${num(o.fee_rt_bp)}</td><td>${num(o.cost_bp)}</td><td>${num(b.median)}</td><td>${num(b.std)}</td><td>${b.count ? num(b.p05) + ' ~ ' + num(b.p95) : '<span class="dim">–</span>'}</td><td>${num(o.sync_per_min, 1)}</td><td>${num(o.min_usd, 0)}</td><td>${o.max_leverage}x</td></tr>`;
     }).join('');
   const cur = e.overview.find(o => o.symbol === s.symbol);
   $('sym-info').innerHTML = cur
-    ? `${esc(cur.symbol)}：Arcus ${esc(cur.category || '')} 吃单 ${esc(cur.fee_label || '?')}/边（Lighter 标准账户 0） · 往返手续费 ${num(cur.fee_rt_bp)}bp · 来回成本约 ${cur.cost_bp ?? '–'}bp（点差 + 手续费），最小单笔约 ${cur.min_usd ?? '–'} 美元，最大杠杆 ${cur.max_leverage}x。` + (cur.bounds ? ` <span class="amber">现在是盘后：Arcus 只能在 ${esc(cur.bounds[0] ?? '–')} ~ ${esc(cur.bounds[1] ?? '–')} 之间成交</span>` : '')
+    ? `${esc(cur.symbol)}：Arcus ${esc(cur.category || '')} ${cur.maker ? '<b>挂单 ALO</b> ' : '吃单 IOC '}${esc(cur.fee_label || '?')}/边（Lighter 标准账户 0） · 往返手续费 <b>${num(cur.fee_rt_bp)}bp</b> · 来回成本约 ${cur.cost_bp ?? '–'}bp，最小单笔约 ${cur.min_usd ?? '–'} 美元，最大杠杆 ${cur.max_leverage}x。` + (cur.bounds ? ` <span class="amber">现在是盘后：Arcus 只能在 ${esc(cur.bounds[0] ?? '–')} ~ ${esc(cur.bounds[1] ?? '–')} 之间成交</span>` : '')
     : '';
 }
 async function tick() {

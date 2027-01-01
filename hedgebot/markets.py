@@ -107,6 +107,12 @@ class ArcusMarket:
             return "?"
         return f"{float(self.taker_fee) * 1e4:g}bp"
 
+    @property
+    def maker_fee_label(self) -> str:
+        if self.maker_fee is None:
+            return "?"
+        return f"{float(self.maker_fee) * 1e4:g}bp"
+
 
 @dataclass
 class LtMarket:
@@ -210,6 +216,41 @@ def ar_clamp_bounds(price: Decimal, market: ArcusMarket, is_buy: bool) -> Decima
         if price < floor:
             return ar_price(floor, market, False)
     return price
+
+
+def ar_maker_price(top: Optional[Tuple[float, float]], market: ArcusMarket, is_buy: bool,
+                   pricing: str = "penny") -> Optional[Decimal]:
+    """计算 Arcus ALO（Post-Only）挂单价：严格不穿过对手盘，且收进盘后成交边界内。
+
+    pricing == "penny"（默认）：买卖差 >= 2 tick 时自动内插 1 tick 抢第一顺位；1 tick 宽则贴买一 / 卖一。
+    pricing == "top"：直接贴买一（买）或卖一（卖）。
+    """
+    if top is None:
+        return None
+    bid, ask = D(top[0]), D(top[1])
+    if bid <= 0 or ask <= bid:
+        return None
+    try:
+        if is_buy:
+            px = ar_price(bid, market, True)
+            if pricing == "penny":
+                tick = ar_tick_at(market, px)
+                cand = ar_price(px + tick, market, True)
+                if px < cand < ask:
+                    px = cand
+            px = ar_clamp_bounds(px, market, True)
+            return px if Decimal(0) < px < ask else None
+        px = ar_price(ask, market, False)
+        if pricing == "penny":
+            tick = ar_tick_at(market, px)
+            if px > tick:
+                cand = ar_price(px - tick, market, False)
+                if bid < cand < px:
+                    px = cand
+        px = ar_clamp_bounds(px, market, False)
+        return px if px > bid else None
+    except (ValueError, ArithmeticError):
+        return None
 
 
 def ar_size(qty: Any, market: ArcusMarket) -> Decimal:

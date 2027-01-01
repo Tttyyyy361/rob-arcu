@@ -75,6 +75,21 @@ class ArcusMarketTest(unittest.TestCase):
         self.assertEqual(M.fmt_decimal(Decimal("0.3880")), "0.388")
         self.assertEqual(M.fmt_decimal(Decimal("1E+3")), "1000")
 
+    def test_ar_maker_price_penny_top_and_bounds(self):
+        m = M.parse_arcus_market(NVDA_ROW)
+        # 1 tick 宽：penny 和 top 都贴买一 / 卖一，绝不穿过对手盘
+        self.assertEqual(M.ar_maker_price((135.00, 135.01), m, True, "penny"), Decimal("135.00"))
+        self.assertEqual(M.ar_maker_price((135.00, 135.01), m, False, "penny"), Decimal("135.01"))
+        # >= 2 tick 宽：penny 内插 1 tick 抢第一顺位，top 严格贴买一 / 卖一
+        self.assertEqual(M.ar_maker_price((135.00, 135.02), m, True, "penny"), Decimal("135.01"))
+        self.assertEqual(M.ar_maker_price((135.00, 135.02), m, False, "penny"), Decimal("135.01"))
+        self.assertEqual(M.ar_maker_price((135.00, 135.02), m, True, "top"), Decimal("135.00"))
+        self.assertEqual(M.ar_maker_price((135.00, 135.02), m, False, "top"), Decimal("135.02"))
+        # 盘后边界夹紧
+        bounded = M.parse_arcus_market({**NVDA_ROW, "upperTradingBound": "135.10"})
+        self.assertEqual(M.ar_maker_price((135.00, 135.05), bounded, True, "penny"), Decimal("134.93"))
+        self.assertIsNone(M.ar_maker_price(None, m, True, "penny"))
+
 
 class LighterRoundingTest(unittest.TestCase):
     def setUp(self):

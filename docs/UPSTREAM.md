@@ -18,7 +18,8 @@
 - **签名（Ed25519 RFC 8032）**：
   - Scheme 1（`placeOrder` / `cancelOrder`）：对按键名排序的紧凑整型 JSON 签名，会话模式在 `s` 和 `t` 之间（或撤单 `op` 和 `v` 之间）加 `"sid":"<session_id>"`，`session_id` 只进签名不进请求体。价格整数一律按顶层 `tickSize` 换算，同时满足当前价格段 `tickTiers`。
   - Scheme 2（`setLeverage` 等）：`纳秒时间戳 + 动作名 + 规范 JSON(body)`。
-- **IOC 状态口径**：`REJECTED` + `IOC_CANCELED`（或 `COULD_NOT_FILL`）且 `filledSize == 0` = 没吃到对手盘（按作废处理，不算拒单）。`goodTilTime` 对 IOC 也必填且须 ≥ 1 个月后（取 40 天）。
+- **挂单 ALO（Post-Only，默认模式）**：`timeInForce: "ALO"`（签名 `"t": 3`），股票/指数/商品类 `effectiveMakerFeePpm = 0`（0 手续费），且跳过 Arcus 吃单限速（speed bump）。若挂单价会立即吃单，交易所回 `REJECTED` + `POST_ONLY_WOULD_CROSS`（按作废处理，0 费用 0 仓位）。由于 Arcus 没有断线自动撤单，挂单期间通过 `orders` 推送 + 事件驱动防逆向检查，一旦触发撤单或部分成交，立刻发高优先级 `cancelOrder`（WS 会话模式优先、REST 兜底）并严格确认终态。
+- **IOC 状态口径**：`REJECTED` + `IOC_CANCELED`（或 `COULD_NOT_FILL`）且 `filledSize == 0` = 没吃到对手盘（按作废处理，不算拒单）。`goodTilTime` 对 IOC 与 ALO 均必填且须 ≥ 1 个月后（取 40 天）。
 
 ## 二、Lighter（Robinhood Chain，`https://api.rh.lighter.xyz` / `wss://api.rh.lighter.xyz/stream`）
 

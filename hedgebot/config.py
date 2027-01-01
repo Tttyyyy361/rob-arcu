@@ -65,6 +65,8 @@ NUMBERS = {
     "sync_ms": (float, 5.0, 0.1, 5000.0, "同步窗口"),
     "slippage_bp": (float, 20.0, 0.5, 500.0, "限价保护"),
     "hl_tol_bp": (float, 0.0, 0.0, 20.0, "Arcus 限价余量"),
+    "maker_timeout_ms": (int, 3000, 200, 60000, "挂单超时"),
+    "maker_cancel_bp": (float, 0.5, 0.0, 50.0, "挂单防逆向撤单缓冲"),
     "fast_move_bp": (float, 0.0, 0.0, 500.0, "盘口插针保护"),
     "baseline_samples": (int, 200, 20, 20000, "基准样本数"),
     "baseline_interval_ms": (int, 500, 50, 60000, "采样间隔"),
@@ -78,6 +80,8 @@ NUMBERS = {
 CHOICES = {
     "mode": ("paper", "live"),
     "exec_mode": ("hl_first",),            # 只做「先 Arcus 后 Lighter」：两腿同时发会留下单腿，不提供
+    "arcus_order_mode": ("alo", "ioc"),    # alo = Arcus 挂单 0 费率（Post-Only），成交后再吃 Lighter；ioc = 双边吃单
+    "maker_pricing": ("penny", "top"),     # penny = 盘口差>=2tick 内插 1 tick 抢排位；top = 贴买一/卖一
     "eval_mode": ("sync", "fresh"),
 }
 BOOL_FIELDS = (
@@ -103,9 +107,15 @@ class Settings:
     max_units: int = 10                # 最多叠几单；到了就只平不开
     leverage: int = 3
     fee_rebate_pct: float = 0.0        # Arcus 手续费事后返还的比例（推荐返佣等）；只用来算利润
-    # hl_first = 先发 Arcus（紧限价 IOC），按它实际成交了多少再发 Lighter：Arcus 没成交 / 只成交一部分都不会留下单腿。
+    # hl_first = 先发 Arcus，按它实际成交了多少再发 Lighter：Arcus 没成交 / 只成交一部分都不会留下单腿。
     exec_mode: str = "hl_first"
-    # Arcus 紧限价（默认开）：Arcus 那张单的限价 = 信号那一刻看到的价（± hl_tol_bp）。价跑了就不成交，不留仓位、不花手续费。
+    # Arcus 下单方式：alo（默认）= Post-Only 挂单（股票/指数 0 手续费、跳过吃单限速），成交后毫秒级吃 Lighter；
+    #                 ioc = 紧限价吃单（股票 2.25bp/边）。「立即全平」一律走 IOC。
+    arcus_order_mode: str = "alo"
+    maker_pricing: str = "penny"           # penny = 盘口宽>=2tick 内插 1 tick 抢第一顺位；top = 严格贴买一 / 卖一
+    maker_timeout_ms: int = 3000           # ALO 挂单最多挂多久（毫秒），超时自动撤单
+    maker_cancel_bp: float = 0.5           # 挂单期间若 Lighter 跑偏导致净利低于 门槛 - 此缓冲，立刻撤单防毒单
+    # Arcus 紧限价（IOC 模式默认开）：Arcus 那张单的限价 = 信号那一刻看到的价（± hl_tol_bp）。价跑了就不成交，不留仓位、不花手续费。
     tight: bool = True
     # 智能动态紧限价（可选）：开启后在 tight 模式下，自动利用「超出 profit_bp 的剩余利润缓冲」动态放宽 Arcus 限价，
     # 最多不超过 max(hl_tol_bp, 剩余利润 × 0.5) 且封顶 slippage_bp，大幅减少踏空同时锁住目标利润。

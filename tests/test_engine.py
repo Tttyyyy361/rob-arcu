@@ -69,9 +69,15 @@ class FakeBroker(Broker):
         elif kind == "unknown_but_filled":       # 应答不明，其实成交了
             result.status = UNKNOWN
             self._apply(pair.symbol, qty if is_buy else -qty, float(limit_px))
-        else:
+        if not (kind in (FILLED, PARTIAL) or kind == "unknown_but_filled"):
             result.detail = step[1] if not isinstance(step, str) and len(step) > 1 else "脚本：" + kind
         return result
+
+    async def place_maker(self, pair, is_buy, qty, limit_px, reduce_only, timeout_ms=3000,
+                          should_cancel=None, wake_event=None):
+        res = await self.place_ioc(pair, is_buy, qty, limit_px, reduce_only)
+        self.orders[-1]["maker"] = True
+        return res
 
     def _apply(self, symbol, delta, price):
         held = self.pos.get(symbol)
@@ -98,7 +104,7 @@ class EngineCase(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings()
         self.settings.apply(self.settings.validated({
             "symbol": "NVDA", "order_usd": 50, "max_units": 3, "profit_bp": 1.0, "cooldown_ms": 0,
-            "baseline_samples": 50, "eval_mode": "sync", "lag_guard": True, **overrides}))
+            "baseline_samples": 50, "eval_mode": "sync", "lag_guard": True, "arcus_order_mode": "ioc", **overrides}))
         self.pairs = {"NVDA": make_pair("NVDA", market_id=15), "AAPL": make_pair("AAPL", market_id=10)}
         self.store = Store(self.tmp.name)
         self.addCleanup(self.store.close)

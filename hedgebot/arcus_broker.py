@@ -23,8 +23,9 @@ import json
 import logging
 import secrets
 import time
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 import websockets
@@ -132,9 +133,11 @@ def order_outcome(row: Dict[str, Any], req_qty: Decimal) -> Optional[Tuple[str, 
             return PARTIAL, filled, avg_f, f"只成交了一部分（{status}）"
         return UNFILLED, Decimal(0), None, "限价内没有对手盘" if status == "CANCELED" else status
     if status in ("REJECTED", "ERROR"):
-        if reason in ("IOC_CANCELED", "COULD_NOT_FILL", "EXPIRED"):
+        if reason in ("IOC_CANCELED", "COULD_NOT_FILL", "EXPIRED", "POST_ONLY_WOULD_CROSS"):
             if filled > 0:
-                return PARTIAL, filled, avg_f, "只成交了一部分，其余被 IOC 撤掉"
+                return PARTIAL, filled, avg_f, "只成交了一部分，其余被交易所撤掉"
+            if reason == "POST_ONLY_WOULD_CROSS":
+                return UNFILLED, Decimal(0), None, "挂单会吃单（POST_ONLY_WOULD_CROSS），已作废"
             return UNFILLED, Decimal(0), None, "限价内没有对手盘"
         if filled > 0:
             return PARTIAL, filled, avg_f, f"成交一部分后被拒（{reason or status}）"
@@ -143,29 +146,39 @@ def order_outcome(row: Dict[str, Any], req_qty: Decimal) -> Optional[Tuple[str, 
 
 
 def trust_push(row: Dict[str, Any]) -> bool:
-    """推送里能直接用的终态：全部成交，或 IOC 一点没吃到。其它终态再按订单号核对一次。"""
+    """推送里能直接用的终态：全部成交、IOC/ALO 零成交作废、或零成交撤单确认。部分成交仍按订单号核对。"""
     status = str(row.get("status") or "").upper()
     filled = _dec(row.get("filledSize"))
     original = _dec(row.get("originalSize"))
     if status == "FILLED":
         return filled is not None and original is not None and filled == original and bool(row.get("avgFillPrice"))
-    if status == "REJECTED" and str(row.get("rejectionReason") or "") in ("IOC_CANCELED", "COULD_NOT_FILL"):
+    if status == "REJECTED" and str(row.get("rejectionReason") or "") in (
+            "IOC_CANCELED", "COULD_NOT_FILL", "POST_ONLY_WOULD_CROSS"):
+        return filled is not None and filled == 0
+    if status == "CANCELED" and str(row.get("cancelReason") or "") != "MODIFY_CANCELED":
         return filled is not None and filled == 0
     return False
 
 
+@dataclass
+class _OrderWaiter:
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    terminal: Optional[Dict[str, Any]] = None
+    partial: Optional[Dict[str, Any]] = None
+
+
 class _OrderBook:
-    """等终态的单：客户单号 → Future。推送来了就把订单行塞进去。"""
+    """等终态 / 部分成交的单：客户单号 → _OrderWaiter。推送来了就唤醒等待者。"""
 
     def __init__(self) -> None:
-        self._waiters: Dict[str, asyncio.Future] = {}
+        self._waiters: Dict[str, _OrderWaiter] = {}
         self._by_oid: Dict[str, str] = {}
         self.pushes = 0
 
-    def expect(self, client_id: str) -> asyncio.Future:
-        fut = asyncio.get_running_loop().create_future()
-        self._waiters[client_id] = fut
-        return fut
+    def expect(self, client_id: str) -> _OrderWaiter:
+        waiter = _OrderWaiter()
+        self._waiters[client_id] = waiter
+        return waiter
 
     def bind(self, client_id: str, order_id: str) -> None:
         if client_id in self._waiters and order_id:
@@ -182,15 +195,20 @@ class _OrderBook:
         cid = str(row.get("clientId") or "")
         if cid not in self._waiters:
             cid = self._by_oid.get(str(row.get("orderId") or ""), "")
-        fut = self._waiters.get(cid) if cid else None
-        if fut is None:
+        waiter = self._waiters.get(cid) if cid else None
+        if waiter is None:
             return
         self.pushes += 1
         status = str(row.get("status") or "").upper()
-        if status in LIVE:
+        if status not in LIVE:
+            if waiter.terminal is None:
+                waiter.terminal = row
+            waiter.event.set()
             return
-        if not fut.done():
-            fut.set_result(row)
+        filled = _dec(row.get("filledSize"))
+        if filled is not None and filled > 0:
+            waiter.partial = row
+            waiter.event.set()
 
 
 class _SessionWs:
@@ -381,6 +399,7 @@ class ArcusBroker(Broker):
         self._prepared: Dict[str, int] = {}
         self._keepalive: Optional[asyncio.Task] = None
         self.stats = {"orders": 0, "ws_orders": 0, "rest_orders": 0, "push_confirms": 0, "poll_confirms": 0,
+                      "maker_orders": 0, "maker_fills": 0, "maker_cancels": 0, "maker_cross_rejects": 0,
                       "unknown": 0, "last_error": ""}
 
     # ---------------------------------------------------------------- 连接
@@ -557,17 +576,17 @@ class ArcusBroker(Broker):
             except Exception as error:  # noqa: BLE001
                 log.debug("Arcus 保活失败：%s", error)
 
-    # ---------------------------------------------------------------- 下单
+    # ---------------------------------------------------------------- 下单与撤单
     def _order_body(self, pair: Pair, client_id: str, is_buy: bool, price: Decimal, size: Decimal,
-                    reduce_only: bool, ts: int, good_til_us: int) -> Dict[str, Any]:
+                    reduce_only: bool, ts: int, good_til_us: int, tif: str = "IOC") -> Dict[str, Any]:
         return {"accountIndex": self.account_index, "address": self.address, "clientId": client_id,
                 "goodTilTime": str(good_til_us), "marketId": pair.hl.market_id,
                 "orderSide": "BUY" if is_buy else "SELL", "orderType": "LIMIT", "price": fmt_decimal(price),
-                "quantity": fmt_decimal(size), "reduceOnly": bool(reduce_only), "timeInForce": "IOC",
+                "quantity": fmt_decimal(size), "reduceOnly": bool(reduce_only), "timeInForce": tif,
                 "timestamp": ts}
 
     async def _send_place(self, pair: Pair, client_id: str, is_buy: bool, price: Decimal, size: Decimal,
-                          reduce_only: bool) -> Tuple[int, Any, float, str]:
+                          reduce_only: bool, tif: str = "IOC") -> Tuple[int, Any, float, str]:
         assert self.signer is not None
         signer = self.signer
         p_ticks, q_quanta = ar_ticks(price, pair.hl), ar_quanta(size, pair.hl)
@@ -578,8 +597,8 @@ class ArcusBroker(Broker):
             message = S.place_message(address=self.address, account_index=self.account_index, client_id=client_id,
                                       ct=ts, good_til_us=good_til, market_id=pair.hl.market_id,
                                       price_ticks=p_ticks, qty_quanta=q_quanta, reduce_only=reduce_only,
-                                      is_buy=is_buy, session_id=sid)
-            body = self._order_body(pair, client_id, is_buy, price, size, reduce_only, ts, good_til)
+                                      is_buy=is_buy, tif=tif, session_id=sid)
+            body = self._order_body(pair, client_id, is_buy, price, size, reduce_only, ts, good_til, tif=tif)
             return "placeOrder", body, ts, signer.sign(message), signer.public_hex
 
         ws = self._ws
@@ -601,26 +620,69 @@ class ArcusBroker(Broker):
             raise _NotSent(f"连不上 Arcus：{_clean(error, 100)}") from error
         return status, reply, send_ms, "rest"
 
+    async def _send_cancel(self, pair: Pair, *, order_id: str = "", client_id: str = "",
+                           prefer_ws: bool = True) -> Tuple[int, Any, str]:
+        """发送撤单请求（幂等，重复撤同一个单号安全）。WS 会话模式优先，失败自动回退 REST。"""
+        if self.signer is None or (not order_id and not client_id):
+            return 0, None, "none"
+        signer = self.signer
+        market_id = pair.hl.market_id
+
+        def build(sid: Optional[str]) -> Tuple[str, Dict[str, Any], int, str, str]:
+            ts = self.clock.next()
+            if order_id:
+                message = S.cancel_message(address=self.address, account_index=self.account_index, ct=ts,
+                                           market_id=market_id, order_id=order_id, session_id=sid)
+                body = {"accountIndex": self.account_index, "address": self.address, "kind": "orderId",
+                        "marketId": market_id, "orderId": order_id, "timestamp": ts}
+            else:
+                message = S.cancel_message(address=self.address, account_index=self.account_index, ct=ts,
+                                           market_id=market_id, client_id=client_id, session_id=sid)
+                body = {"accountIndex": self.account_index, "address": self.address, "clientId": client_id,
+                        "kind": "clientId", "marketId": market_id, "timestamp": ts}
+            return "cancelOrder", body, ts, signer.sign(message), signer.public_hex
+
+        ws = self._ws
+        if prefer_ws and self.cfg.use_ws_order and ws is not None and ws.connected:
+            try:
+                status, msg, _ = await ws.post(build, min(self.timeout_sec, 4.0))
+                return status, msg, "ws"
+            except Exception as error:  # noqa: BLE001
+                log.debug("Arcus WS 撤单失败，改走 REST：%s", error)
+        try:
+            _, body, ts, signature, _ = build(None)
+            status, reply = await self._post_signed("/v1/cancelOrder", body, ts, signature,
+                                                    session=self._order_session)
+            return status, reply, "rest"
+        except Exception as error:  # noqa: BLE001
+            log.warning("Arcus REST 撤单失败：%s", error)
+            return 0, None, "err"
+
+    def _validate_order(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal,
+                        reduce_only: bool) -> Tuple[Decimal, Decimal]:
+        if self.signer is None:
+            raise ValueError("Arcus 没连上")
+        market = pair.hl
+        size = ar_size(qty, market)
+        if size <= 0 or (reduce_only and size != qty):
+            raise ValueError("数量按 stepSize 取整后为 0，或只减仓数量有零头")
+        price = ar_clamp_bounds(ar_price(limit_px, market, is_buy), market, is_buy)
+        if not reduce_only:
+            if size < market.min_size:
+                raise ValueError(f"数量 {size} 小于最小下单量 {market.min_size}")
+            if size * price < market.min_notional:
+                raise ValueError(f"名义 {size * price:.2f} 小于最小 {market.min_notional} 美元")
+        if market.max_size is not None and size > market.max_size:
+            raise ValueError(f"数量 {size} 超过单笔上限 {market.max_size}")
+        return size, price
+
     async def place_ioc(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal,
                         reduce_only: bool) -> LegResult:
         started = time.perf_counter()
-        market = pair.hl
         result = LegResult(venue=HL, status=REJECTED, is_buy=is_buy, req_qty=qty, limit_px=limit_px,
                            reduce_only=reduce_only, sent_wall_ms=int(time.time() * 1000))
         try:
-            if self.signer is None:
-                raise ValueError("Arcus 没连上")
-            size = ar_size(qty, market)
-            if size <= 0 or (reduce_only and size != qty):
-                raise ValueError("数量按 stepSize 取整后为 0，或只减仓数量有零头")
-            price = ar_clamp_bounds(ar_price(limit_px, market, is_buy), market, is_buy)
-            if not reduce_only:
-                if size < market.min_size:
-                    raise ValueError(f"数量 {size} 小于最小下单量 {market.min_size}")
-                if size * price < market.min_notional:
-                    raise ValueError(f"名义 {size * price:.2f} 小于最小 {market.min_notional} 美元")
-            if market.max_size is not None and size > market.max_size:
-                raise ValueError(f"数量 {size} 超过单笔上限 {market.max_size}")
+            size, price = self._validate_order(pair, is_buy, qty, limit_px, reduce_only)
         except (ValueError, ArithmeticError) as error:
             result.detail = f"没有发单：{error}"
             result.done_ms = (time.perf_counter() - started) * 1000
@@ -669,6 +731,200 @@ class ArcusBroker(Broker):
                 self.stats["last_error"] = result.detail
             result.done_ms = (time.perf_counter() - started) * 1000
 
+    async def place_maker(self, pair: Pair, is_buy: bool, qty: Decimal, limit_px: Decimal, reduce_only: bool,
+                          timeout_ms: int = 3000, should_cancel: Optional[Callable[[], str]] = None,
+                          wake_event: Optional[asyncio.Event] = None) -> LegResult:
+        """Arcus Post-Only（ALO）0 费率挂单：跳过吃单限速、等成交或防逆向撤单，一定等到终态才返回。"""
+        started = time.perf_counter()
+        result = LegResult(venue=HL, status=REJECTED, is_buy=is_buy, req_qty=qty, limit_px=limit_px,
+                           reduce_only=reduce_only, sent_wall_ms=int(time.time() * 1000))
+        try:
+            size, price = self._validate_order(pair, is_buy, qty, limit_px, reduce_only)
+        except (ValueError, ArithmeticError) as error:
+            result.detail = f"没有发单：{error}"
+            result.done_ms = (time.perf_counter() - started) * 1000
+            return result
+        result.req_qty, result.limit_px = size, price
+        client_id = "rm" + secrets.token_hex(8)
+        result.order_id = client_id
+        waiter = self._orders.expect(client_id)
+        self.stats["orders"] += 1
+        self.stats["maker_orders"] += 1
+        try:
+            try:
+                status, body, send_ms, _ = await self._send_place(
+                    pair, client_id, is_buy, price, size, reduce_only, tif="ALO")
+                result.send_ms = send_ms
+            except _NotSent as error:
+                result.detail = f"没有发单：{error}"
+                return result
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as error:
+                result.status = UNKNOWN
+                result.detail = f"挂单请求发出后出错（{type(error).__name__}），立即尝试撤单并核实"
+                await self._send_cancel(pair, client_id=client_id)
+                await self._resolve_by_client(pair, result, client_id, cancel_if_live=True)
+                return result
+            kind, value = classify_place(status, body)
+            if kind == "refused":
+                if "POST_ONLY_WOULD_CROSS" in value.upper():
+                    result.status = UNFILLED
+                    result.detail = "挂单会吃单（POST_ONLY_WOULD_CROSS），已作废"
+                    self.stats["maker_cross_rejects"] += 1
+                else:
+                    result.detail = value
+                return result
+            if kind == "unknown":
+                result.status = UNKNOWN
+                result.detail = value
+                await self._send_cancel(pair, client_id=client_id)
+                await self._resolve_by_client(pair, result, client_id, cancel_if_live=True)
+                return result
+            order_id = value
+            result.order_id = order_id
+            self._orders.bind(client_id, order_id)
+            early = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
+            if isinstance(early, dict) and early.get("filledSize") is not None and trust_push(
+                    {**early, "originalSize": early.get("originalSize") or fmt_decimal(size)}):
+                row = {**early, "originalSize": early.get("originalSize") or fmt_decimal(size)}
+                self._apply_row(pair, result, row, size)
+                if result.status == UNFILLED and "POST_ONLY_WOULD_CROSS" in result.detail:
+                    self.stats["maker_cross_rejects"] += 1
+                return result
+            await self._manage_maker(pair, result, waiter, order_id, size, timeout_ms, should_cancel, wake_event)
+            return result
+        finally:
+            self._orders.done(client_id)
+            if result.status in (FILLED, PARTIAL):
+                self.stats["maker_fills"] += 1
+            if result.status == UNKNOWN:
+                self.stats["unknown"] += 1
+            if result.status in (REJECTED, UNKNOWN):
+                self.stats["last_error"] = result.detail
+            result.done_ms = (time.perf_counter() - started) * 1000
+
+    async def _wait_signal(self, waiter: _OrderWaiter, wake_event: Optional[asyncio.Event], timeout: float) -> None:
+        if timeout <= 0:
+            return
+        if wake_event is None:
+            try:
+                await asyncio.wait_for(waiter.event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            return
+        t1 = asyncio.create_task(waiter.event.wait())
+        t2 = asyncio.create_task(wake_event.wait())
+        try:
+            _, pending = await asyncio.wait((t1, t2), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            for task in (t1, t2):
+                if not task.done():
+                    task.cancel()
+            raise
+
+    async def _manage_maker(self, pair: Pair, result: LegResult, waiter: _OrderWaiter, order_id: str, size: Decimal,
+                            timeout_ms: int, should_cancel: Optional[Callable[[], str]],
+                            wake_event: Optional[asyncio.Event]) -> None:
+        loop = asyncio.get_running_loop()
+        rest_deadline = loop.time() + max(0.05, timeout_ms / 1000.0)
+        push_ok = self._ws is not None and self._ws.orders_ready
+        next_poll = loop.time() + (1.5 if push_ok else 0.25)
+        cancel_reason = ""
+        while True:
+            waiter.event.clear()
+            if wake_event is not None:
+                wake_event.clear()
+            if waiter.terminal is not None:
+                row = waiter.terminal
+                if trust_push(row) and self._apply_row(pair, result, row, size):
+                    self.stats["push_confirms"] += 1
+                    if result.status == UNFILLED and "POST_ONLY_WOULD_CROSS" in result.detail:
+                        self.stats["maker_cross_rejects"] += 1
+                    return
+                await self._await_terminal(pair, result, waiter, order_id, size)
+                return
+            if waiter.partial is not None:
+                cancel_reason = "部分成交，立即撤剩余锁定对冲量"
+                break
+            if should_cancel is not None:
+                why = should_cancel()
+                if why:
+                    cancel_reason = why
+                    break
+            now = loop.time()
+            if now >= rest_deadline:
+                cancel_reason = "挂单超时"
+                break
+            if now >= next_poll:
+                try:
+                    row = await self._fetch_order(order_id)
+                except (aiohttp.ClientError, asyncio.TimeoutError, BrokerError):
+                    row = None
+                if row is not None:
+                    if self._apply_row(pair, result, row, size):
+                        self.stats["poll_confirms"] += 1
+                        if result.status == UNFILLED and "POST_ONLY_WOULD_CROSS" in result.detail:
+                            self.stats["maker_cross_rejects"] += 1
+                        return
+                    filled = _dec(row.get("filledSize"))
+                    if filled is not None and filled > 0:
+                        cancel_reason = "部分成交，立即撤剩余锁定对冲量"
+                        break
+                push_ok = self._ws is not None and self._ws.orders_ready
+                next_poll = loop.time() + (1.5 if push_ok else 0.25)
+            wait = min(0.03, max(0.0, rest_deadline - loop.time()), max(0.0, next_poll - loop.time()))
+            await self._wait_signal(waiter, wake_event, wait)
+
+        # ---- 主动撤单并严格等到终态（绝不留悬空挂单）----
+        self.stats["maker_cancels"] += 1
+        await self._send_cancel(pair, order_id=order_id, prefer_ws=True)
+        deadline = loop.time() + self.resolve_sec
+        retry_at = [loop.time() + 0.6, loop.time() + 1.6, loop.time() + 3.0]
+        next_poll = loop.time() + (0.20 if (self._ws and self._ws.orders_ready) else 0.08)
+        pushed = False
+        while True:
+            waiter.event.clear()
+            now = loop.time()
+            if waiter.terminal is not None and not pushed:
+                pushed = True
+                row = waiter.terminal
+                if trust_push(row) and self._apply_row(pair, result, row, size):
+                    self.stats["push_confirms"] += 1
+                    if result.status == UNFILLED:
+                        result.detail = f"挂单已撤（{cancel_reason}）"
+                    return
+                next_poll = now
+            if retry_at and now >= retry_at[0]:
+                retry_at.pop(0)
+                await self._send_cancel(pair, order_id=order_id, prefer_ws=False)
+            wait = min(next_poll, deadline) - now
+            if wait > 0:
+                if waiter.terminal is None:
+                    try:
+                        await asyncio.wait_for(waiter.event.wait(), timeout=wait)
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(wait)
+            if loop.time() >= deadline:
+                break
+            try:
+                row = await self._fetch_order(order_id)
+            except (aiohttp.ClientError, asyncio.TimeoutError, BrokerError):
+                row = None
+            if row is not None and self._apply_row(pair, result, row, size):
+                self.stats["poll_confirms"] += 1
+                if result.status == UNFILLED:
+                    result.detail = f"挂单已撤（{cancel_reason}）"
+                return
+            next_poll = loop.time() + self.poll_every_sec
+        result.status = UNKNOWN
+        result.detail = f"挂单 {order_id} 撤单（{cancel_reason}）后 {self.resolve_sec:.0f} 秒仍未确认终态，请立即到 Arcus 检查是否有未撤挂单"
+
     def _apply_row(self, pair: Pair, result: LegResult, row: Dict[str, Any], size: Decimal) -> bool:
         mid = row.get("marketId")
         if mid is not None and int(mid) != pair.hl.market_id:
@@ -690,7 +946,7 @@ class ArcusBroker(Broker):
         row = body.get("order") if isinstance(body.get("order"), dict) else body
         return row if str(row.get("orderId") or "") == order_id else None
 
-    async def _await_terminal(self, pair: Pair, result: LegResult, waiter: asyncio.Future, order_id: str,
+    async def _await_terminal(self, pair: Pair, result: LegResult, waiter: _OrderWaiter, order_id: str,
                               size: Decimal) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.resolve_sec
@@ -698,19 +954,20 @@ class ArcusBroker(Broker):
         next_poll = loop.time() + (self.poll_after_sec if push_ok else 0.08)
         pushed = False
         while True:
+            waiter.event.clear()
             now = loop.time()
-            if waiter.done() and not pushed:
+            if waiter.terminal is not None and not pushed:
                 pushed = True
-                row = waiter.result()
+                row = waiter.terminal
                 if trust_push(row) and self._apply_row(pair, result, row, size):
                     self.stats["push_confirms"] += 1
                     return
                 next_poll = now                      # 推送里是别的终态：马上按订单号核对
             wait = min(next_poll, deadline) - now
             if wait > 0:
-                if not waiter.done():
+                if waiter.terminal is None:
                     try:
-                        await asyncio.wait_for(asyncio.shield(waiter), timeout=wait)
+                        await asyncio.wait_for(waiter.event.wait(), timeout=wait)
                         continue
                     except asyncio.TimeoutError:
                         pass
@@ -729,8 +986,9 @@ class ArcusBroker(Broker):
         result.status = UNKNOWN
         result.detail = f"订单 {order_id} 已受理，{self.resolve_sec:.0f} 秒内没查到终态，结果不明"
 
-    async def _resolve_by_client(self, pair: Pair, result: LegResult, client_id: str) -> None:
-        """结果不明：只读地按客户单号在订单历史里找。找到终态就按它；找不到保持不明。"""
+    async def _resolve_by_client(self, pair: Pair, result: LegResult, client_id: str,
+                                 cancel_if_live: bool = False) -> None:
+        """结果不明：只读地按客户单号在订单历史里找。找到终态就按它；ALO 若仍活着则立刻撤单；找不到保持不明。"""
         for attempt in range(5):
             await asyncio.sleep(0.6 + 0.4 * attempt)
             try:
@@ -742,12 +1000,15 @@ class ArcusBroker(Broker):
             if status != 200 or not mine:
                 continue
             row = mine[0]
-            result.order_id = str(row.get("orderId") or result.order_id)
+            oid = str(row.get("orderId") or result.order_id)
+            result.order_id = oid
             if self._apply_row(pair, result, row, result.req_qty):
                 result.detail = f"下单应答不明，按订单历史核实：{result.status} 成交 {result.filled_qty}" + \
                     (f"（{result.detail}）" if result.detail else "")
                 return
-        result.detail += "；之后几秒的订单历史里没找到这张单（多半没下成，但不能确定）"
+            if cancel_if_live and oid:
+                await self._send_cancel(pair, order_id=oid, prefer_ws=False)
+        result.detail += "；之后几秒的订单历史里没找到终态（不能确定，需人工核对）"
 
     async def actual_fees(self, legs: List[LegResult]) -> None:
         mine = [l for l in legs if l.venue == HL and l.filled_qty > 0 and l.fee_usd is None and l.order_id]

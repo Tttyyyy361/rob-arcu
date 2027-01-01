@@ -18,20 +18,25 @@ OWNER = "0x" + "ab" * 20
 class SettingsTest(unittest.TestCase):
     def test_defaults_are_paper_and_arcus_ready(self):
         s = Settings()
-        self.assertEqual((s.mode, s.symbol, s.eval_mode, s.lag_guard, s.exec_mode),
-                         ("paper", "", "fresh", False, "hl_first"))
+        self.assertEqual((s.mode, s.symbol, s.eval_mode, s.lag_guard, s.exec_mode, s.arcus_order_mode),
+                         ("paper", "", "fresh", False, "hl_first", "alo"))
         self.assertEqual((s.profit_bp, s.order_usd, s.max_units, s.baseline_samples), (0.0, 50.0, 10, 200))
+        self.assertEqual((s.maker_pricing, s.maker_timeout_ms, s.maker_cancel_bp), ("penny", 3000, 0.5))
 
     def test_validation(self):
         s = Settings()
         changes = s.validated({"profit_bp": "-2.5", "max_units": 30, "symbol": " nvda ", "lag_guard": 1,
-                               "eval_mode": "sync", "nonsense": 1})
+                               "eval_mode": "sync", "arcus_order_mode": "ioc", "maker_pricing": "top",
+                               "maker_timeout_ms": 2500, "maker_cancel_bp": 1.2, "nonsense": 1})
         self.assertEqual(changes, {"profit_bp": -2.5, "max_units": 30, "symbol": "NVDA", "lag_guard": True,
-                                   "eval_mode": "sync"})
+                                   "eval_mode": "sync", "arcus_order_mode": "ioc", "maker_pricing": "top",
+                                   "maker_timeout_ms": 2500, "maker_cancel_bp": 1.2})
         s.apply(changes)
         self.assertEqual((s.profit_bp, s.max_units, s.symbol), (-2.5, 30, "NVDA"))
         for bad in ({"order_usd": 5}, {"max_units": 2.5}, {"max_units": 0}, {"profit_bp": "abc"}, {"mode": "real"},
-                    {"exec_mode": "both"}, {"symbol": "NV'DA<x>"}, {"fee_rebate_pct": 120}, {"sync_ms": float("nan")}):
+                    {"exec_mode": "both"}, {"arcus_order_mode": "gtt"}, {"maker_pricing": "mid"},
+                    {"maker_timeout_ms": 50}, {"maker_cancel_bp": -1},
+                    {"symbol": "NV'DA<x>"}, {"fee_rebate_pct": 120}, {"sync_ms": float("nan")}):
             with self.assertRaises(ConfigError):
                 s.validated(bad)
 

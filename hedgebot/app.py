@@ -121,11 +121,13 @@ class App:
         log.info("重启后自动恢复：%s", message)
 
     def apply_fees(self) -> None:
-        """Arcus 按合约的实际吃单费率（effectiveTakerFeePpm）× (1 − 返还比例)；Lighter 实盘用账户自己的吃单费率（标准账户 = 0）。"""
+        """Arcus 按当前下单方式（ALO 挂单 0bp / IOC 吃单 2.25bp）折算费率；Lighter 实盘用账户吃单费率（标准账户 = 0）。"""
         keep = Decimal(1) - Decimal(str(self.settings.fee_rebate_pct)) / Decimal(100)
+        maker = self.settings.arcus_order_mode == "alo"
         tick = getattr(self._lt, "taker_fee_tick", None) if self.live_ok else None
         for pair in self.pairs.values():
-            pair.fee_hl = (pair.hl.taker_fee or Decimal(0)) * keep
+            raw = (pair.hl.maker_fee if (maker and pair.hl.maker_fee is not None) else pair.hl.taker_fee) or Decimal(0)
+            pair.fee_hl = raw * keep if raw > 0 else raw
             pair.fee_lt = Decimal(tick) / Decimal(1_000_000) if tick is not None else pair.lt.taker_fee
 
     def _need_engine(self) -> Engine:

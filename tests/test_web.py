@@ -174,7 +174,11 @@ class FlowTest(PanelCase):
         saved = json.load(open(self.core.settings_path, encoding="utf-8"))
         self.assertEqual((saved["symbol"], saved["max_units"]), ("NVDA", 30))
         pair = self.core.pairs["NVDA"]
-        self.assertAlmostEqual(float(pair.fee_hl), 0.00009 * 0.2)       # 返还 80%：按剩下的 20% 算利润
+        self.assertAlmostEqual(float(pair.fee_hl), 0.0)                 # 默认 ALO 挂单模式：股票类 0 手续费
+        self.assertAlmostEqual(pair.fee_round_trip_bp, 0.0)
+        status, _ = await self.post("/api/settings", {"arcus_order_mode": "ioc"})
+        self.assertEqual(status, 200)
+        self.assertAlmostEqual(float(pair.fee_hl), 0.00009 * 0.2)       # 切回 IOC + 返还 80%：按剩下的 20% 算利润
         self.assertAlmostEqual(pair.fee_round_trip_bp, 0.36)
         for bad, message in (({"order_usd": "5"}, "单笔金额"), ({"symbol": "TSLA"}, "没有这个同名合约"),
                              ({"max_units": "2.5"}, "整数"), ({"profit_bp": "x"}, "数字")):
